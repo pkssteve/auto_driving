@@ -57,12 +57,17 @@ def main():
         parser.add_argument(f"--{name}", type=Path, required=True)
     for name in ("training-recordings", "validation-recordings"):
         parser.add_argument(f"--{name}", type=Path, action="append", required=True)
+    for name in ("training-native", "validation-native"):
+        parser.add_argument(f"--{name}", type=Path, action="append", default=[])
     parser.add_argument("--steps", type=int, default=180)
     args = parser.parse_args()
     if args.steps < 40:
         parser.error("Choose at least 40 refinement steps.")
     if {p.resolve() for p in args.training_recordings} & {p.resolve() for p in args.validation_recordings}:
         parser.error("Training and validation recordings must be distinct.")
+    native_paths = (*args.training_native, *args.validation_native, args.held_native)
+    if len({p.resolve() for p in native_paths}) != len(native_paths):
+        parser.error("Use separate synchronized native captures for training, validation, and held evaluation.")
     torch.set_num_threads(1)
     rng = torch.Generator().manual_seed(58034)
     scripts = Path(__file__).parent
@@ -75,6 +80,8 @@ def main():
     calibrator.requires_grad_(False)
     train = [sample for path in args.training_recordings for sample in helper["recorded_samples"](path, 14)]
     validation = [sample for path in args.validation_recordings for sample in helper["recorded_samples"](path, 12)]
+    train.extend(sample for path in args.training_native for sample in helper["native_capture"](path)[1])
+    validation.extend(sample for path in args.validation_native for sample in helper["native_capture"](path)[1])
     if not train or not validation:
         parser.error("Provide nonempty training and validation recording directories.")
     bank = helper["training_data"](driver.scene, train, rng, (OBSTACLE,), prioritize_obstacles=True)
@@ -98,6 +105,8 @@ def main():
                "validation_samples": len(validation), "corridor_training_pixels": len(known),
                "training_recordings": [str(path) for path in args.training_recordings],
                "validation_recordings": [str(path) for path in args.validation_recordings],
+               "training_native": [str(path) for path in args.training_native],
+               "validation_native": [str(path) for path in args.validation_native],
                "held_native": str(args.held_native)}
     start_metrics = validation_before["36"]
     capacity = max(1, round(.05 * start_metrics["unconfirmed_exact_voxels"]))
