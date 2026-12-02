@@ -122,6 +122,25 @@ def projected_poses(env, episode, ticks):
     return targets
 
 
+def recorded_poses(env, episode, ticks, camera_archive):
+    """Stage the camera exposures using the original recorded vehicle transforms."""
+    expected_name = f"{episode['scenario']}-{episode['controller']}-{episode['seed']}-cameras.npz"
+    if camera_archive.name != expected_name:
+        raise ValueError(f"The camera archive for this report must be named {expected_name}.")
+    with np.load(camera_archive, allow_pickle=False) as archive:
+        transforms = archive.get("ego_transform_xyz_pitch_yaw_roll")
+        exposures = archive["ticks"]
+    if (exposures.ndim != 1 or not np.issubdtype(exposures.dtype, np.integer)
+            or not (np.diff(exposures) > 0).all() or not ticks.issubset(exposures)
+            or transforms is None or transforms.shape != (len(exposures), 6)
+            or not np.issubdtype(transforms.dtype, np.floating) or not np.isfinite(transforms).all()):
+        raise ValueError("The camera archive needs finite original transforms for the requested exposure ticks.")
+    env.prepare(episode["seed"])
+    return [(carla.Transform(carla.Location(x=x, y=y, z=z), carla.Rotation(pitch=pitch, yaw=yaw, roll=roll)),
+             {"replay_tick": tick, "recorded_transform": [x, y, z, pitch, yaw, roll]})
+            for tick, (x, y, z, pitch, yaw, roll) in zip(map(int, exposures), transforms, strict=True) if tick in ticks]
+
+
 def capture(env, targets, *, attach_group, read_group):
     env.ego.set_simulate_physics(False)
     settings = env.world.get_settings()
@@ -165,16 +184,19 @@ def main():
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--tick", type=int, nargs="+", required=True)
     parser.add_argument("--reference-progress", type=float, nargs="+", default=[])
-    parser.add_argument("--projected-poses", action="store_true",
-                        help="Use approximate route-relative poses when controls cannot reproduce a drive.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--projected-poses", action="store_true",
+                      help="Use approximate route-relative poses when controls cannot reproduce a drive.")
+    mode.add_argument("--recorded-transforms", type=Path,
+                      help="Use the vehicle transforms in the original camera recording.")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     report = json.loads(args.report.read_text())
     episode, = report["results"]
     if episode["scenario"] not in ("lane", "obstacle"):
         parser.error("Pose replay capture expects a lane or stationary obstacle drive report.")
-    if args.projected_poses and args.reference_progress:
-        parser.error("Projected poses require exposure ticks from the saved drive.")
+    if (args.projected_poses or args.recorded_transforms) and args.reference_progress:
+        parser.error("Staged poses require exposure ticks from the saved drive.")
     if any(tick < 0 or tick >= len(episode["trace"]) or not episode["trace"][tick]["camera_updated"]
            for tick in args.tick):
         parser.error("Each tick must identify a camera exposure in the saved drive.")
@@ -195,8 +217,16 @@ def main():
             weather = env.world.get_weather()
             weather.sun_altitude_angle = report["sun_altitude_deg"]
             env.world.set_weather(weather)
-        targets = (projected_poses(env, episode, set(args.tick)) if args.projected_poses else
-                   poses(env, episode, set(args.tick), sorted(set(args.reference_progress))))
+        ticks = set(args.tick)
+        if args.recorded_transforms:
+            capture_mode = "recorded_transforms"
+            targets = recorded_poses(env, episode, ticks, args.recorded_transforms)
+        elif args.projected_poses:
+            capture_mode = "projected_pose"
+            targets = projected_poses(env, episode, ticks)
+        else:
+            capture_mode = "action_replay"
+            targets = poses(env, episode, ticks, sorted(set(args.reference_progress)))
         print(f"Prepared {len(targets)} poses for three camera modalities.", flush=True)
         helpers = runpy.run_path(str(Path(__file__).with_name("capture-pedestrian-diagnostic.py")))
         rgb, depth, tags = capture(env, targets, attach_group=helpers["attach_group"], read_group=helpers["read_group"])
@@ -205,7 +235,7 @@ def main():
         np.savez_compressed(args.output / "supervision.npz", rgb=rgb, depth_cm=depth, semantic=classes, tags=tags)
         write_json(args.output / "capture.json", {"seed": episode["seed"], "dt_s": DT,
                                                 "scenario": episode["scenario"], "town": options.town,
-                                                "capture_mode": "projected_pose" if args.projected_poses else "action_replay",
+                                                "capture_mode": capture_mode,
                                                 "fixed_camera_exposure": options.fixed_camera_exposure,
                                                 "cameras": [mount.name for mount in MOUNTS],
                                                 "poses": [row for _, row in targets]})

@@ -167,6 +167,7 @@ def simulate(args, scenario, seed, name, driver, reference_start=None, recorded_
     env = MovingHazardEnv(args, scenario)
     frames, trace = [], []
     capture_ticks, capture_images, navigation, wheel_angles, regenerative_deceleration = [], [], [], [], []
+    capture_transforms = []
     measured_speeds = []
     started = monotonic()
     try:
@@ -232,6 +233,10 @@ def simulate(args, scenario, seed, name, driver, reference_start=None, recorded_
                 if camera_update:
                     capture_ticks.append(tick)
                     capture_images.append(observation["camera"].copy())
+                    transform = env.ego.get_transform()
+                    location, rotation = transform.location, transform.rotation
+                    capture_transforms.append((location.x, location.y, location.z,
+                                               rotation.pitch, rotation.yaw, rotation.roll))
             history_used = False
             if camera_update:
                 geometry, semantic = driver.observe(observation["camera"], speed, time_s=tick * DT)
@@ -287,6 +292,7 @@ def simulate(args, scenario, seed, name, driver, reference_start=None, recorded_
             nav = np.stack(navigation)
             np.savez_compressed(args.output / f"{scenario}-{name}-{seed}-cameras.npz",
                                 rgb=np.stack(capture_images), ticks=np.asarray(capture_ticks),
+                                ego_transform_xyz_pitch_yaw_roll=np.asarray(capture_transforms),
                                 speed=nav[:, 0], measured_speed_mps=np.asarray(measured_speeds), nav=nav, dt_s=DT,
                                 steering_angle_deg=np.asarray(wheel_angles),
                                 regenerative_decel_mps2=np.asarray(regenerative_deceleration))
