@@ -891,3 +891,5 @@ CARLA 코드와 에셋, LEAD 코드와 가중치는 각 배포처의 조건을 �
 [새벽 실험 4 — 카메라 관측 누락](docs/experiments/2026-12-03-overnight-dropout.md)
 
 [새벽 실험 5 — 움직이는 앞차와 간격 유지](docs/experiments/2026-12-03-overnight-following.md)
+
+[희미한 차선과 중앙선의 복원 실험](docs/experiments/2026-12-03-overnight-marking-confidence.md)
