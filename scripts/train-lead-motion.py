@@ -11,7 +11,12 @@ from torch.nn import functional as F
 
 from avlab.metrics import write_json
 from avlab.semantic_labels import VEHICLE
-from avlab.surround import VOXEL_EDGE
+from avlab.surround import GRID_ORIGIN, VOXEL_EDGE
+
+
+FORWARD_START = 18
+LATERAL_START = 12
+WHEELBASE_M = 2.875
 
 
 class LeadMotion(nn.Module):
@@ -45,12 +50,39 @@ def align_previous_scene(previous, forward_displacement):
     return F.grid_sample(previous[:, None], grid, mode="bilinear", align_corners=False)[:, 0]
 
 
-def read_recording(folder, *, lateral_range=2.2, align_ego_motion=False):
+def wheel_displacement(ticks, speed, steering, timestep):
+    """Integrate the observed vehicle velocity and front-wheel angle up to each exposure."""
+    result = [(0., 0., 0.)]
+    for start, end in zip(ticks[:-1], ticks[1:], strict=True):
+        distance = .5 * (speed[start:end] + speed[start + 1:end + 1]) * timestep
+        step_yaw = np.tan(np.deg2rad(steering[start:end])) * distance / WHEELBASE_M
+        heading = np.cumsum(step_yaw) - step_yaw / 2.
+        result.append((distance @ np.cos(heading), distance @ np.sin(heading), step_yaw.sum()))
+    return np.asarray(result, dtype=np.float32)
+
+
+def align_wheel_motion(previous, displacement):
+    """Sample the last vehicle-voxel field in the current vehicle's horizontal frame."""
+    _, rows, columns = previous.shape
+    x_min = GRID_ORIGIN[0] + FORWARD_START * VOXEL_EDGE[0]
+    y_min = GRID_ORIGIN[1] + LATERAL_START * VOXEL_EDGE[1]
+    x = x_min + (torch.arange(rows, dtype=previous.dtype)[None, :, None] + .5) * VOXEL_EDGE[0]
+    y = y_min + (torch.arange(columns, dtype=previous.dtype)[None, None, :] + .5) * VOXEL_EDGE[1]
+    dx, dy, yaw = torch.as_tensor(displacement, dtype=previous.dtype).T[:, :, None, None]
+    cos, sin = yaw.cos(), yaw.sin()
+    x_old, y_old = dx + cos * x - sin * y, dy + sin * x + cos * y
+    grid = torch.stack((2 * (y_old - y_min) / (columns * VOXEL_EDGE[1]) - 1,
+                        2 * (x_old - x_min) / (rows * VOXEL_EDGE[0]) - 1), dim=-1)
+    return F.grid_sample(previous[:, None], grid, mode="bilinear", align_corners=False)[:, 0]
+
+
+def read_recording(folder, *, lateral_range=2.2, align_ego_motion=False, align_wheels=False):
     report = json.loads((folder / "report.json").read_text())
     with np.load(folder / "reconstructed.npz", allow_pickle=False) as source:
         ticks = source["ticks"]
         file = source["source"].item()
-        values = source["semantics"][:, VEHICLE, 1:7, 18:48, 12:36].max(axis=1)
+        values = source["semantics"][:, VEHICLE, 1:7, FORWARD_START:48, LATERAL_START:36].max(axis=1)
+        steering = source.get("steering_angle_deg") if align_wheels else None
     match, = (row for row in report["results"] if row["scenario"] == "lead"
               and file == f"lead-{row['controller']}-{row['seed']}-cameras.npz")
     states = [match["initial"], *match["trace"]]
@@ -62,6 +94,12 @@ def read_recording(folder, *, lateral_range=2.2, align_ego_motion=False):
     prior_speed = torch.cat((speed[:1], speed[:-1]))
     if align_ego_motion:
         previous = align_previous_scene(previous, .5 * (speed + prior_speed) * dt)
+    elif align_wheels:
+        if steering is None or not np.isfinite(steering).all() or len(steering) != len(states) - 1:
+            raise ValueError(f"The recording needs a measured front-wheel angle for every control tick: {folder}.")
+        motion = wheel_displacement(ticks, np.asarray([row["ego_speed_mps"] for row in states]),
+                                    steering, report["dt_s"])
+        previous = align_wheel_motion(previous, motion)
     telemetry = torch.stack((speed / 6., (speed - prior_speed) / 6., dt / .7), dim=1)
     range_m = torch.tensor([states[i]["actor_ego_forward_m"] for i in ticks])
     closure = speed - torch.tensor([states[i]["actor_speed_mps"] for i in ticks])
@@ -131,8 +169,11 @@ def main():
                         help="Include recordings with a lead center this far from the ego heading axis.")
     parser.add_argument("--lateral-jitter", type=int, default=0,
                         help="Shift both reconstructed scenes by this many lateral voxels during training.")
-    parser.add_argument("--align-ego-motion", action="store_true",
-                        help="Translate the prior vehicle voxels by ego motion measured between exposures.")
+    alignment = parser.add_mutually_exclusive_group()
+    alignment.add_argument("--align-ego-motion", action="store_true",
+                           help="Translate the prior vehicle voxels with longitudinal motion.")
+    alignment.add_argument("--align-wheel-motion", action="store_true",
+                           help="Translate and rotate prior voxels using speed and the front-wheel angle.")
     parser.add_argument("--balance-drives", action="store_true",
                         help="Give each training drive equal sampling weight regardless of its exposure count.")
     args = parser.parse_args()
@@ -146,7 +187,8 @@ def main():
     if not 0 <= args.lateral_jitter <= 4:
         parser.error("Use at most four lateral voxels of shift.")
     torch.set_num_threads(1)
-    observations = {"lateral_range": args.lateral_range, "align_ego_motion": args.align_ego_motion}
+    observations = {"lateral_range": args.lateral_range, "align_ego_motion": args.align_ego_motion,
+                    "align_wheels": args.align_wheel_motion}
     fit = [read_recording(path, **observations) for path in args.train_drive]
     tests = {str(path): read_recording(path, **observations) for path in args.test_drive}
     if any(not len(data[0]) for data in (*fit, *tests.values())):
@@ -160,6 +202,7 @@ def main():
                "selected_by_training_steps_only": args.steps, "variants": {}, "with_history_missing": {},
                "history_dropout": args.history_dropout, "lateral_range_m": args.lateral_range,
                "lateral_jitter_voxels": args.lateral_jitter, "align_ego_motion": args.align_ego_motion,
+               "align_wheel_motion": args.align_wheel_motion,
                "balance_drives": args.balance_drives}
     for temporal in ((True,) if args.history_dropout else (False, True)):
         torch.manual_seed(80290)
@@ -192,6 +235,7 @@ def main():
                                                        for key, value in tests.items()}
         torch.save({"architecture": "lead-motion-prototype-v1", "temporal": temporal,
                     "align_ego_motion": args.align_ego_motion and temporal,
+                    "align_wheel_motion": args.align_wheel_motion and temporal,
                     "weights": model.state_dict()}, args.output / f"{name}.pt")
         write_json(args.output / "training.json", results)
     print({key: {case: {metric: row[metric] for metric in ("range_mae_m", "closing_speed_mae_mps")}

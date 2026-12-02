@@ -118,6 +118,8 @@ def main():
     parser.add_argument("--preserve-weight", type=float, default=.8,
                         help="Weight for preserving the previous encoder on archived observations.")
     parser.add_argument("--learning-rate", type=float, default=.00035)
+    parser.add_argument("--readout-only", action="store_true",
+                        help="Train only the last lane-pose layer and retain the learned 3D features.")
     parser.add_argument("--balance-routes", action="store_true",
                         help="Sample recordings equally and include the worst validation group in checkpoint selection.")
     parser.add_argument("--centerline-dropout", type=float, default=0.,
@@ -186,7 +188,11 @@ def main():
     retained_drives = [recorded_drive(path, annotations)[0] for path in args.preserve_drive]
 
     encoder = deepcopy(source).train().requires_grad_(True)
-    optimizer = torch.optim.AdamW(encoder.parameters(), lr=args.learning_rate)
+    if args.readout_only:
+        encoder.requires_grad_(False)
+        encoder.layers[-1].requires_grad_(True)
+    optimizer = torch.optim.AdamW([parameter for parameter in encoder.parameters() if parameter.requires_grad],
+                                  lr=args.learning_rate)
     args.output.mkdir(parents=True, exist_ok=False)
     output = args.output / "candidate.pt"
     payload = torch.load(args.checkpoint, weights_only=True)
@@ -209,6 +215,7 @@ def main():
             str(path): len(images) for path, images in zip(args.preserve_drive, retained_drives, strict=True)
         }
     report["learning_rate"] = args.learning_rate
+    report["readout_only"] = args.readout_only
     def objective(model, measurements):
         ordinary = rank_scores(measurements, balance_routes=args.balance_routes)
         if not args.road_surface_selection_weight:
