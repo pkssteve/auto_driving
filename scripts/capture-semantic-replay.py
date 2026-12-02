@@ -81,7 +81,9 @@ def poses(env, episode, ticks, progress):
             action = env.cruising() if reference else row["requested"]
             _, _, ended, truncated, info = env.step(action)
             if ended or truncated:
-                if info["outcome"] != "success":
+                recorded_end = (not reference and tick == len(episode["trace"]) - 1
+                                and info["outcome"] == episode["outcome"])
+                if info["outcome"] != "success" and not recorded_end:
                     raise RuntimeError(f"Reference pose collection ended with {info['outcome']}.")
                 break
         if reference and pending:
@@ -169,15 +171,16 @@ def main():
     args = parser.parse_args()
     report = json.loads(args.report.read_text())
     episode, = report["results"]
-    if episode["scenario"] != "lane":
-        parser.error("Pose replay capture expects a lane drive report.")
+    if episode["scenario"] not in ("lane", "obstacle"):
+        parser.error("Pose replay capture expects a lane or stationary obstacle drive report.")
     if args.projected_poses and args.reference_progress:
         parser.error("Projected poses require exposure ticks from the saved drive.")
     if any(tick < 0 or tick >= len(episode["trace"]) or not episode["trace"][tick]["camera_updated"]
            for tick in args.tick):
         parser.error("Each tick must identify a camera exposure in the saved drive.")
     args.output.mkdir(parents=True, exist_ok=False)
-    options = SimpleNamespace(port=args.port, pedestrian_conflict=False, start_stopped=False,
+    options = SimpleNamespace(port=args.port, town=report.get("town", "Town04"),
+                              pedestrian_conflict=False, start_stopped=False,
                               approach_prepare_progress=report.get("approach_prepare_progress_m", 33.5),
                               lane_start_offset=report.get("lane_start_offset_m", 0),
                               lane_start_heading=report.get("lane_start_heading_deg", 0),
@@ -185,7 +188,7 @@ def main():
                               lane_runway_m=report.get("lane_runway_m"),
                               pedestrian_release_delay=None, capture_only_rendering=False,
                               camera_every=round(report["camera_period_s"] / DT))
-    env = MovingHazardEnv(options, "lane")
+    env = MovingHazardEnv(options, episode["scenario"])
     try:
         if report.get("sun_altitude_deg") is not None:
             weather = env.world.get_weather()
@@ -200,6 +203,7 @@ def main():
         classes = np.stack([laboratory(tags[i], depth[i], pose) for i, (pose, _) in enumerate(targets)])
         np.savez_compressed(args.output / "supervision.npz", rgb=rgb, depth_cm=depth, semantic=classes, tags=tags)
         write_json(args.output / "capture.json", {"seed": episode["seed"], "dt_s": DT,
+                                                "scenario": episode["scenario"], "town": options.town,
                                                 "capture_mode": "projected_pose" if args.projected_poses else "action_replay",
                                                 "cameras": [mount.name for mount in MOUNTS],
                                                 "poses": [row for _, row in targets]})
