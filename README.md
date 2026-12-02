@@ -885,3 +885,5 @@ CARLA 코드와 에셋, LEAD 코드와 가중치는 각 배포처의 조건을 �
 [가중치 모델 카드](https://huggingface.co/ln2697/transfuser-carla-123d)
 
 [새벽 실험 3 — 선행 감속과 신규 차단물](docs/experiments/2026-12-03-overnight-anticipation.md)
+
+[곡선 차단물 인식 실험](docs/experiments/2026-12-03-overnight-obstacle-perception.md)
