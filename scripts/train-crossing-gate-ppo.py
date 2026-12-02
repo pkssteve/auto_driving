@@ -28,13 +28,15 @@ class Track(NamedTuple):
     release: np.ndarray
     dt: float
     weight: float
+    clear_lane: bool = False
 
 
 class CrossingGateReplay(gym.Env):
     """Replay perception while signed pedal changes affect speed and forward clearance."""
 
-    def __init__(self, tracks):
+    def __init__(self, tracks, *, clear_lane_cost=0.):
         self.tracks = tracks
+        self.clear_lane_cost = clear_lane_cost
         self.sampling = np.asarray([track.weight for track in tracks], dtype=np.float64)
         self.sampling /= self.sampling.sum()
         self.observation_space = gym.spaces.Box(-np.inf, np.inf, (tracks[0].hidden.shape[1],), dtype=np.float32)
@@ -73,6 +75,9 @@ class CrossingGateReplay(gym.Env):
         if track.release[index]:
             reward -= 2.7 * max(0., track.reference[index] - signed)
             reward -= .30 * max(0., -self.speed_error)
+        if self.clear_lane_cost and track.clear_lane:
+            reward -= self.clear_lane_cost * max(0., -signed - .05) * float(speed < 5.8)
+            reward -= .25 * max(0., speed - 5.8)**2
         self.pedal_delta = difference
         self.tick += 1
         completed = self.tick == len(track.hidden)
@@ -108,8 +113,12 @@ def main():
     for key in ('checkpoint','dataset','output'):
         parser.add_argument(f'--{key}',type=Path,required=True)
     parser.add_argument('--rounds',type=int,default=2)
+    parser.add_argument('--clear-lane-cost',type=float,default=0.,
+                        help='Cost of unnecessary brake below 5.8 m/s on clear lane training recordings.')
     if (args := parser.parse_args()).rounds < 1:
         parser.error('Choose at least one PPO round.')
+    if not np.isfinite(args.clear_lane_cost) or args.clear_lane_cost < 0.:
+        parser.error('The clear-lane cost must be finite and nonnegative.')
     torch.set_num_threads(1)
     torch.manual_seed(32913)
     scripts=Path(__file__).parent
@@ -133,13 +142,16 @@ def main():
         duration=sample[1]['dt_s']
         state,offsets,strength=hidden_tracks(sample,recovery,model,scene_maps)
         tracks.append(Track(state,raw,offsets,strength,actions[:,1]-actions[:,2],sample[1]['measured_speed_mps'],
-                            sample[1]['gap'],*windows(sample),float(duration),float(case.get('weight',1.))))
+                            sample[1]['gap'],*windows(sample),float(duration),float(case.get('weight',1.)),
+                            sample[0] == 'lane'))
     if not tracks or not any(track.occupied.any() for track in tracks):
         parser.error('Provide at least one observed lane-occupying crossing.')
     if any(not np.isfinite(track.weight) or track.weight<=0 for track in tracks):
         parser.error('Supply positive finite sampling weights.')
+    if args.clear_lane_cost and not any(track.clear_lane for track in tracks):
+        parser.error('A clear-lane cost requires clear lane training recordings.')
 
-    env=DummyVecEnv([lambda:CrossingGateReplay(tracks) for _ in range(8)])
+    env=DummyVecEnv([lambda:CrossingGateReplay(tracks, clear_lane_cost=args.clear_lane_cost) for _ in range(8)])
     agent=PPO('MlpPolicy',env,seed=32913,device='cpu',n_steps=128,batch_size=256,n_epochs=5,
               learning_rate=.00020,gamma=.98,target_kl=.02,
               policy_kwargs={'net_arch':{'pi':[],'vf':[48,32]},'log_std_init':-1.25})
@@ -157,9 +169,14 @@ def main():
         signed=actions[:,1]-actions[:,2]
         adjacent=occupied[1:] & occupied[:-1]
         result['occupied_mean_change']=float(abs(np.diff(signed)[adjacent]).mean()) if adjacent.any() else None
+        if sample[0] == 'lane':
+            speed = sample[1]['measured_speed_mps']
+            result['clear_below_5_8_brake_ticks'] = int(((speed < 5.8) & (actions[:, 2] > .05)).sum())
+            result['stopped_brake_ticks'] = int(((speed < .25) & (actions[:, 2] > .05)).sum())
         return result
 
-    results={'baseline':{name:score(name,actions) for name,actions in original.items()},'rounds':[]}
+    results={'baseline':{name:score(name,actions) for name,actions in original.items()},'rounds':[],
+             'clear_lane_cost': args.clear_lane_cost, 'train_clear_lanes': sum(track.clear_lane for track in tracks)}
     try:
         for _ in range(args.rounds):
             agent.learn(12288,reset_num_timesteps=False)
