@@ -39,6 +39,8 @@ class MovingHazardEnv(CarlaEnv):
                                          else round(args.pedestrian_release_delay / DT))
         lead_release_delay = getattr(args, "lead_release_delay", None)
         self.lead_release_ticks = None if lead_release_delay is None else round(lead_release_delay / DT)
+        self.lead_cruise_speed_mps = getattr(args, "lead_cruise_speed", 4.0)
+        self.lead_event_brake = getattr(args, "lead_event_brake", 1.0)
         self.lead_stop_tick = None
         self.lead_released = False
         self.capture_only_rendering = args.capture_only_rendering
@@ -109,11 +111,11 @@ class MovingHazardEnv(CarlaEnv):
             if self.lead_stop_tick is not None:
                 self.lead_released = self.steps - self.lead_stop_tick >= self.lead_release_ticks
         braking = self.event_active and not self.lead_released
-        error = 4.0 - speed
+        error = self.lead_cruise_speed_mps - speed
         control = carla.VehicleControl(
             steer=float(np.clip(steer, -0.7, 0.7)),
             throttle=0.0 if braking else float(np.clip(error * 0.35, 0, 0.7)),
-            brake=1.0 if braking else float(np.clip(-error, 0, 1)),
+            brake=self.lead_event_brake if braking else float(np.clip(-error, 0, 1)),
         )
         self.hazard.apply_control(control)
 

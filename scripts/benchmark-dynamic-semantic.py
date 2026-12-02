@@ -192,10 +192,10 @@ def simulate(args, scenario, seed, name, driver, reference_start=None, recorded_
                 env.advance_preparation()
         initial = env.hazard_measurements()
         initial["pre_event_steps"] = env.steps
+        waypoint = env.route.waypoint(initial["ego_progress_m"])
+        initial.update(road_id=waypoint.road_id, lane_id=waypoint.lane_id)
         if any(env.lane_start):
-            waypoint = env.route.waypoint(initial["ego_progress_m"])
-            initial.update(ego_heading_error_deg=env.staged_lane_heading, road_id=waypoint.road_id,
-                           lane_id=waypoint.lane_id, camera_alignment=env.first_camera_alignment)
+            initial.update(ego_heading_error_deg=env.staged_lane_heading, camera_alignment=env.first_camera_alignment)
         if reference_start is not None:
             margins = {"ego_progress_m": 0.25, "ego_speed_mps": 0.30}
             if driver is not None:
@@ -204,7 +204,9 @@ def simulate(args, scenario, seed, name, driver, reference_start=None, recorded_
                     margins["ego_heading_error_deg"] = 0.25
             if env.hazard is not None:
                 margins.update(actor_route_gap_m=0.25, actor_lateral_m=0.10, actor_speed_mps=0.20)
-            if any(abs(initial[key] - reference_start[key]) > margin for key, margin in margins.items()):
+            different_lane = any(key in reference_start and initial[key] != reference_start[key]
+                                 for key in ("road_id", "lane_id"))
+            if different_lane or any(abs(initial[key] - reference_start[key]) > margin for key, margin in margins.items()):
                 raise RuntimeError(f"{scenario} simulated approach differs from the recorded start: {initial}.")
         env.event_active = True
         seen_frame = None
@@ -324,12 +326,16 @@ def main():
     parser.add_argument("--port", default=2465, type=int)
     parser.add_argument("--town", default="Town04", help="Short name of the installed CARLA map.")
     parser.add_argument("--lead-seed", default=37210, type=int)
+    parser.add_argument("--lead-cruise-speed", type=float, default=4.0,
+                        help="Target speed in m/s for the simulated lead actor before braking and after release.")
+    parser.add_argument("--lead-event-brake", type=float, default=1.0,
+                        help="Friction brake request applied to the lead actor during the event.")
     parser.add_argument("--lead-release-delay", type=float,
                         help="Resume driving this many simulated seconds after the lead vehicle stops.")
     parser.add_argument("--obstacle-seed", default=4400, type=int)
     parser.add_argument("--lane-seed", type=int, action="append")
     parser.add_argument("--lane-road", type=int, nargs=2, metavar=("ROAD", "LANE"),
-                        help="Stage a lane trial on a specific continuous lane.")
+                        help="Stage the trial on a specific continuous lane.")
     parser.add_argument("--lane-runway-m", type=float,
                         help="Minimum lane length after preparation for a trial on a short road.")
     parser.add_argument("--lane-start-offset", type=float, default=0.0,
@@ -379,8 +385,12 @@ def main():
         parser.error("Lane-marking strength must be between 0 and 1.")
     if args.lane_marking_strength != 1. and (args.scenario != ["lane"] or args.references or args.steering != "policy"):
         parser.error("Reduced lane paint requires a policy-controlled lane-only trial.")
-    if args.lane_road and args.scenario != ["lane"]:
-        parser.error("A specified lane is only supported in lane-only trials.")
+    if args.lane_road and args.scenario not in (["lane"], ["lead"], ["obstacle"]):
+        parser.error("A specified lane requires a single lane, lead, or obstacle scenario.")
+    if not 0. < args.lead_cruise_speed <= 6. or not 0. < args.lead_event_brake <= 1.:
+        parser.error("Lead speed must be between 0 and 6 m/s and braking must be above 0 and at most 1.")
+    if (args.lead_cruise_speed, args.lead_event_brake) != (4., 1.) and args.scenario is not None and "lead" not in args.scenario:
+        parser.error("Lead motion settings require a lead trial.")
     if args.lead_release_delay is not None and ((args.scenario is not None and "lead" not in args.scenario)
             or not np.isfinite(args.lead_release_delay) or args.lead_release_delay < DT):
         parser.error("--lead-release-delay requires a lead trial and a positive duration.")
@@ -431,6 +441,9 @@ def main():
             parser.error("Reference missing exposure ticks must match the live report.")
         if previous.get("lead_release_delay_s") != args.lead_release_delay:
             parser.error("Reference lead release timing must match the live report.")
+        if (previous.get("lead_cruise_speed_mps", 4.), previous.get("lead_event_brake", 1.)) != (
+                args.lead_cruise_speed, args.lead_event_brake):
+            parser.error("Reference lead speed and braking must match the live report.")
         if previous.get("pedestrian_conflict", False) != args.pedestrian_conflict:
             parser.error("Reference pedestrian staging must match the live report.")
         if previous.get("pedestrian_release_delay_s") != args.pedestrian_release_delay:
@@ -477,6 +490,7 @@ def main():
                     "lane_runway_m": args.lane_runway_m,
                     "steering": args.steering,
                     "lead_release_delay_s": args.lead_release_delay,
+                    "lead_cruise_speed_mps": args.lead_cruise_speed, "lead_event_brake": args.lead_event_brake,
                     "lane_marking_strength": args.lane_marking_strength,
                     "event_ticks": args.event_ticks, "models": dict(args.model or []), "results": results,
                     "pedestrian_conflict": args.pedestrian_conflict,
