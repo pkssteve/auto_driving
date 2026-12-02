@@ -1,0 +1,253 @@
+"""Train the learned hazard readout on 3D replays of a braking and restarting lead."""
+
+import argparse
+import json
+from pathlib import Path
+import runpy
+from typing import NamedTuple
+
+import gymnasium as gym
+import numpy as np
+from stable_baselines3 import PPO
+from stable_baselines3.common.vec_env import DummyVecEnv
+import torch
+
+from avlab.longitudinal import blend_pedals
+from avlab.metrics import write_json
+from avlab.semantic_world import SemanticDriver, decode_pedals
+
+
+OFFSETS = np.linspace(-1., 1., 17, dtype=np.float32)
+
+
+class ReplayTrack(NamedTuple):
+    features: np.ndarray
+    commands: np.ndarray
+    reference: np.ndarray
+    speed: np.ndarray
+    gap: np.ndarray
+    lead_speed: np.ndarray
+    dt: float
+    sampling_weight: float
+
+
+def acceleration(command, speed, propulsion_gain, brake_gain):
+    pedals = blend_pedals(max(0., command), max(0., -command), speed, regenerative=True)
+    return (propulsion_gain * pedals.accelerator - brake_gain * pedals.friction_brake
+            - pedals.regenerative_decel_mps2)
+
+
+class SpacingReplay(gym.Env):
+    """Replay scene observations with speed and gap changes from the sampled action."""
+
+    def __init__(self, tracks):
+        self.tracks = tracks
+        self.sampling = np.asarray([track.sampling_weight for track in tracks], dtype=np.float64)
+        self.sampling /= self.sampling.sum()
+        width = tracks[0].features.shape[1]
+        self.observation_space = gym.spaces.Box(-np.inf, np.inf, (width,), dtype=np.float32)
+        self.action_space = gym.spaces.Box(-1., 1., (1,), dtype=np.float32)
+
+    def reset(self, *, seed=None, options=None):
+        super().reset(seed=seed)
+        self.track = self.tracks[self.np_random.choice(len(self.tracks), p=self.sampling)]
+        self.tick = 0
+        self.speed_error = 0.
+        self.travel_error = 0.
+        self.last_command_change = 0.
+        self.propulsion_gain = self.np_random.uniform(4.7, 6.8)
+        self.brake_gain = self.np_random.uniform(11., 15.)
+        return self.track.features[0].copy(), {}
+
+    def step(self, action):
+        track, i = self.track, self.tick
+        offset = float(action[0])
+        command = float(np.interp(offset, OFFSETS, track.commands[i]))
+        reference = track.reference[i]
+        command_change = command - reference
+        speed = max(0., track.speed[i] + self.speed_error)
+        applied = acceleration(command, speed, self.propulsion_gain, self.brake_gain)
+        baseline = acceleration(reference, track.speed[i], self.propulsion_gain, self.brake_gain)
+        self.speed_error += track.dt * (applied - baseline - .45 * self.speed_error)
+        self.speed_error = max(-track.speed[i], self.speed_error)
+        self.travel_error += track.dt * self.speed_error
+
+        reward = -2.5 * command_change**2 - 1.2 * (command_change - self.last_command_change)**2 - .10 * offset**2
+        info = {"speed_mps": speed, "command": command}
+        if np.isfinite(track.gap[i]):
+            gap = track.gap[i] - self.travel_error
+            closing = max(0., speed - track.lead_speed[i])
+            desired = 2.5 + .65 * speed + closing**2 / 5.
+            deficit = min(10., max(0., desired - gap))
+            reward -= .5 * deficit**2 + 2.0 * max(0., command) * deficit
+            if track.lead_speed[i] >= .5 and gap >= 4.5:
+                target = min(5., track.lead_speed[i] + .25 * max(0., gap - 6.))
+                reward -= .30 * max(0., target - speed)**2
+            if gap < .4:
+                reward -= 12.
+            info.update(gap_m=gap, closing_mps=closing)
+        self.last_command_change = command_change
+        self.tick += 1
+        finished = self.tick == len(track.features)
+        return track.features[min(self.tick, len(track.features) - 1)].copy(), float(reward), False, finished, info
+
+
+@torch.inference_mode()
+def track_from_scene(case, scene, replay, policy, scene_maps):
+    _, data, _ = scene
+    recovery, raw, actions = (torch.from_numpy(array) for array in replay)
+    width = policy.pedal_hazard[0].in_features
+    inputs = recovery[:, :width]
+    hidden = policy.pedal_hazard[1](policy.pedal_hazard[0](inputs))
+    lane = policy.crossing_lane
+    encoded = lane.encoder(scene_maps(scene)) if lane is not None else None
+    offsets = recovery.new_tensor(OFFSETS)
+    responses = []
+    for offset in offsets:
+        logits = raw + offset * raw.new_tensor([1., -1.])
+        features = torch.cat((recovery[:, :-2], logits), dim=1)
+        correction = policy.pedal_recovery(features)
+        if lane is not None:
+            correction = correction + lane.estimates(encoded, features)[1].unsqueeze(1)
+        pedals = (logits + correction * raw.new_tensor([1., -1.])).tanh()
+        output = decode_pedals(torch.cat((torch.zeros_like(correction), pedals), dim=1), signed=True)
+        responses.append(output[:, 1] - output[:, 2])
+    commands = torch.stack(responses, dim=1)
+    reference = actions[:, 1] - actions[:, 2]
+    torch.testing.assert_close(commands[:, len(offsets) // 2], reference, rtol=0., atol=2e-6)
+
+    gap = np.full(len(recovery), np.inf)
+    if case["kind"] == "lead":
+        report = json.loads((Path(case["folder"]) / "report.json").read_text())
+        matches = [episode for episode in report["results"]
+                   if episode["controller"] == case.get("controller", "candidate")
+                   and (case.get("seed") is None or episode["seed"] == case["seed"])]
+        episode, = matches
+        states = [episode["initial"], *episode["trace"][:-1]]
+        gap = np.asarray([row["bumper_gap_m"] for row in states])
+        comparable = [abs(row["actor_lateral_m"] - row["ego_lateral_m"]) <= 1.5 for row in states]
+        gap = np.where(comparable, gap, np.inf)
+    return ReplayTrack(hidden.numpy(), commands.numpy(), reference.numpy(), data["measured_speed_mps"],
+                       gap, data["actor_speed"], float(data["dt_s"]), float(case.get("weight", 1.)))
+
+
+def replay_score(scene, track, baseline, actions):
+    kind, data, _ = scene
+    current = actions[:, 1] - actions[:, 2]
+    original = baseline[:, 1] - baseline[:, 2]
+    result = {"maximum_steering_change": float(np.abs(actions[:, 0] - baseline[:, 0]).max()),
+              "mean_absolute_pedal_change": float(np.mean(np.abs(current - original))),
+              "max_absolute_pedal_change": float(np.abs(current - original).max())}
+    if kind == "lead":
+        closing = track.speed - track.lead_speed
+        risk = (track.gap < 5.) & (closing > .1)
+        result["short_gap_ticks"] = int(risk.sum())
+        result["accelerator_at_short_gap_ticks"] = int((risk & (actions[:, 1] > .05)).sum())
+        stop = np.flatnonzero(track.lead_speed < .25)
+        restart = np.flatnonzero((track.lead_speed >= .5) & (np.arange(len(current)) > stop[0])) if len(stop) else []
+        if len(restart):
+            after = current[restart[0]:restart[0] + round(1.5 / track.dt)]
+            result["restart_mean_signed_pedal"] = float(after.mean())
+    elif kind == "pedestrian":
+        occupied = (data["gap"] > 0.) & (np.abs(data["lateral"]) <= 1.5)
+        result["occupied_accelerator_ticks"] = int((occupied & (actions[:, 1] > .05)).sum())
+    return result
+
+
+def simulate_offsets(track, offsets):
+    """Evaluate fixed 3D replays using common sampled pedal gains."""
+    env = SpacingReplay([track])
+    rewards, gaps, close_ticks = [], [], []
+    for seed in (113, 347, 809):
+        env.reset(seed=seed)
+        total = 0.
+        count = 0
+        distances = []
+        for offset in offsets:
+            _, reward, _, _, info = env.step([offset])
+            total += reward
+            if "gap_m" in info:
+                distances.append(info["gap_m"])
+                count += info["command"] > .05 and info["closing_mps"] > .1 and info["gap_m"] < 5.
+        rewards.append(total)
+        if distances:
+            gaps.append(min(distances))
+            close_ticks.append(count)
+    return {"mean_reward": float(np.mean(rewards)),
+            "worst_bumper_gap_m": None if not gaps else float(min(gaps)),
+            "mean_accelerator_at_short_gap_ticks": None if not close_ticks else float(np.mean(close_ticks)),
+            "maximum_absolute_readout_delta": float(np.max(np.abs(offsets)))}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("checkpoint", "dataset", "output"):
+        parser.add_argument(f"--{name}", required=True, type=Path)
+    parser.add_argument("--rounds", default=3, type=int)
+    args = parser.parse_args()
+    if args.rounds < 1:
+        parser.error("Choose at least one PPO round.")
+    torch.set_num_threads(1)
+    driver = SemanticDriver(args.checkpoint, "cpu")
+    policy = driver.policy
+    if policy.pedal_hazard is None or policy.pedal_recovery is None or not driver.signed_pedals:
+        parser.error("Provide a signed-pedal model with learned hazard and recovery layers.")
+    scripts = Path(__file__).parent
+    tape = runpy.run_path(str(scripts / "train-pedal-recovery.py"))
+    scene_maps = runpy.run_path(str(scripts / "train-crossing-lane.py"))["scene_maps"]
+    cases = json.loads(args.dataset.read_text())
+    samples, tracks, baseline = {}, {}, {}
+    for key, case in cases.items():
+        sample = tape["prepare"](case, driver)
+        replay = tape["replay"](driver, sample)
+        samples[key], baseline[key] = sample, replay[-1]
+        tracks[key] = track_from_scene(case, sample, replay, policy, scene_maps)
+    training = [track for key, track in tracks.items() if cases[key]["split"] == "train"]
+    if not any(np.isfinite(track.gap).any() for track in training):
+        parser.error("Provide a lead recording with bumper clearances for training.")
+    if any(not np.isfinite(track.sampling_weight) or track.sampling_weight <= 0. for track in training):
+        parser.error("Specify positive finite sample weights.")
+
+    env = DummyVecEnv([lambda: SpacingReplay(training) for _ in range(8)])
+    agent = PPO("MlpPolicy", env, seed=23349, device="cpu", n_steps=128, batch_size=256, n_epochs=5,
+                learning_rate=.0002, gamma=.98, target_kl=.025,
+                policy_kwargs={"net_arch": {"pi": [], "vf": [48, 32]}, "log_std_init": -2.})
+    with torch.no_grad():
+        agent.policy.action_net.weight.zero_()
+        agent.policy.action_net.bias.zero_()
+    final = policy.pedal_hazard[-1]
+    frozen_weight, frozen_bias = final.weight.detach().clone(), final.bias.detach().clone()
+
+    def score(outputs):
+        return {key: replay_score(sample, tracks[key], baseline[key], outputs[key]) for key, sample in samples.items()}
+
+    payload = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+    args.output.mkdir(parents=True, exist_ok=False)
+    baseline_model = {key: simulate_offsets(track, np.zeros(len(track.features))) for key, track in tracks.items()}
+    result = {"baseline": score(baseline), "baseline_physics_replay": baseline_model, "rounds": [], "dataset": cases}
+    try:
+        for _ in range(args.rounds):
+            agent.learn(8192, reset_num_timesteps=False)
+            with torch.no_grad():
+                final.weight.copy_(frozen_weight + agent.policy.action_net.weight)
+                final.bias.copy_(frozen_bias + agent.policy.action_net.bias)
+            name = f"round-{agent.num_timesteps}.pt"
+            payload["policy"] = policy.state_dict()
+            torch.save(payload, args.output / name)
+            measures = score({key: tape["replay"](driver, scene)[-1] for key, scene in samples.items()})
+            physics = {}
+            with torch.no_grad():
+                for key, track in tracks.items():
+                    offset = agent.policy.action_net(torch.from_numpy(track.features)).squeeze(1).numpy()
+                    physics[key] = simulate_offsets(track, offset)
+            result["rounds"].append({"file": name, "steps": agent.num_timesteps, "metrics": measures,
+                                     "physics_replay": physics})
+            write_json(args.output / "training.json", result)
+            print(name, {key: metrics for key, metrics in measures.items() if cases[key]["kind"] == "lead"},
+                  flush=True)
+    finally:
+        env.close()
+
+
+if __name__ == "__main__":
+    main()
