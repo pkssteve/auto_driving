@@ -13,12 +13,21 @@ from avlab.metrics import write_json
 from avlab.semantic_world import SemanticDriver
 
 
-def drop_crossing_exposures(sample, count):
+def crossing_window(telemetry, lead_s):
+    occupied = (abs(telemetry["lateral"]) <= 1.5) & (telemetry["gap"] > 0.)
+    window = occupied.copy()
+    lookahead = min(len(window) - 1, round(lead_s / float(telemetry["dt_s"])))
+    for offset in range(1, lookahead + 1):
+        window[:-offset] |= occupied[offset:]
+    return window
+
+
+def drop_crossing_exposures(sample, count, *, lead_s=0.):
     kind, telemetry, frames = sample
     if kind != "pedestrian":
         return None
-    occupied = (abs(telemetry["lateral"]) <= 1.5) & (telemetry["gap"] > 0.)
-    available = [tick for tick in frames if tick and occupied[tick]]
+    window = crossing_window(telemetry, lead_s)
+    available = [tick for tick in frames if tick and window[tick]]
     if len(available) < count:
         return None
     missing = set(available[:count])
@@ -73,9 +82,15 @@ def main():
     for name in ("checkpoint", "dataset", "output"):
         parser.add_argument(f"--{name}", required=True, type=Path)
     parser.add_argument("--steps", type=int, default=180)
+    parser.add_argument("--omission-lead-s", type=float, default=0.,
+                        help="Include this much time before a crossing in observation-dropout sampling.")
+    parser.add_argument("--pre-entry-brake-s", type=float, default=0.,
+                        help="Include imminent crossing ticks in the training-only brake objective.")
     args = parser.parse_args()
     if args.steps < 60:
         parser.error("Choose at least 60 refinement steps.")
+    if not all(np.isfinite(value) and 0. <= value <= 2. for value in (args.omission_lead_s, args.pre_entry_brake_s)):
+        parser.error("Choose lookahead intervals between zero and two seconds.")
     torch.set_num_threads(1)
     helper = Path(__file__).parent
     tape = runpy.run_path(str(helper / "train-pedal-recovery.py"))
@@ -94,7 +109,7 @@ def main():
         reference = torch.from_numpy(nominal[-1][:, 1] - nominal[-1][:, 2])
         traces[label] = {"ordinary": original}
         for count in (1, 2):
-            if (missing := drop_crossing_exposures(original, count)) is not None:
+            if (missing := drop_crossing_exposures(original, count, lead_s=args.omission_lead_s)) is not None:
                 traces[label][str(count)] = missing
         if row["split"] != "train":
             continue
@@ -103,7 +118,8 @@ def main():
             torch.testing.assert_close(physical_pedal(readout, *nominal_features), reference, atol=2e-6, rtol=0.)
         weight = torch.full_like(reference, float(row.get("weight", 1.)))
         data = original[1]
-        marked = np.asarray(original[0] == "pedestrian") & (abs(data["lateral"]) <= 1.5) & (data["gap"] > 0.) & (data["gap"] < 19.)
+        marked = (np.asarray(original[0] == "pedestrian") & crossing_window(data, args.pre_entry_brake_s)
+                  & (data["gap"] > 0.) & (data["gap"] < 19.))
         marked = torch.from_numpy(marked)
         if row.get("preserve"):
             marked.zero_()
@@ -131,7 +147,8 @@ def main():
 
     before = evaluate()
     report = {"before": before, "rounds": [], "anchors": anchors, "missing_training_ticks": len(guide),
-              "dataset": str(args.dataset)}
+              "dataset": str(args.dataset), "omission_lead_s": args.omission_lead_s,
+              "pre_entry_brake_s": args.pre_entry_brake_s}
     for label, pressure in (("consistency", False), ("yield", True)):
         readout.load_state_dict(initial)
         optimizer = torch.optim.AdamW(readout.parameters(), lr=.00025, weight_decay=.001)
