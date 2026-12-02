@@ -297,7 +297,7 @@ def main():
             or torch.count_nonzero(output[1:, -LANE_CONTROL_HIDDEN:])
             or torch.count_nonzero(output[0, :-LANE_CONTROL_HIDDEN])):
         raise ValueError("The source must have a steering head independent of the pedal head.")
-    encoder = model.policy.voxel_lane
+    encoder = model.policy.steering_lane_pose
     recordings = distance_profiles if args.distance_profiles else observation_errors
     rollout = distance_dynamics if args.distance_profiles else recorded_dynamics
     rollout_options = {"pose_conditioned": args.pose_conditioned} if args.distance_profiles else {}

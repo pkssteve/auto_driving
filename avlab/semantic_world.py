@@ -54,6 +54,7 @@ STEERING_CONTEXT = "front-wheel-angle-v1"
 STEERING_ANGLE_SCALE_DEG = 45.0
 ROAD_CONTEXT = "camera-road-surface-v1"
 REGEN_CONTEXT = "applied-regenerative-deceleration-v1"
+STEERING_LANE_READOUT = "separate-voxel-lane-readout-v1"
 PEDESTRIAN_SURFACES = "rgb-pedestrian-surfaces-v1"
 PEDESTRIAN_LABEL_RESIDUAL = "pedestrian-label-residual-v1"
 PEDESTRIAN_CONFIDENCE = 0.45
@@ -443,7 +444,7 @@ class SemanticPedalPolicy(nn.Module):
                  road_context=False, regen_context=False, lane_pose_context=False, voxel_lane_context=False,
                  steering_limit=1.0, pedal_speed_context=False, pedal_hazard_context=False, pedal_recovery_context=False,
                  pedal_recovery_blend=False, pedal_recovery_repair=False, pedal_recovery_crossing=False,
-                 pedal_recovery_phase=False, crossing_lane_context=False):
+                 pedal_recovery_phase=False, crossing_lane_context=False, steering_lane_readout=False):
         super().__init__()
         self.corridor_context = corridor_context
         self.motion_context = motion_context
@@ -453,6 +454,12 @@ class SemanticPedalPolicy(nn.Module):
         self.regen_context = regen_context
         self.lane_pose_context = lane_pose_context
         self.voxel_lane = VoxelLaneEncoder() if voxel_lane_context else None
+        self.steering_lane_readout = None
+        if steering_lane_readout:
+            if self.voxel_lane is None or not (lane_pose_context and steering_context and regen_context and pedal_speed_context):
+                raise ValueError("A separate steering readout requires the measured pedal and voxel lane policy.")
+            lane_readout = self.voxel_lane.layers[-1]
+            self.steering_lane_readout = nn.Linear(lane_readout.in_features, lane_readout.out_features)
         self.steering_limit = steering_limit
         self.corridor_ranges = ((2.25, 5.25), (5.25, 8.25), (8.25, 12.0), (12.0, 18.0))
         corridor_width = len(self.corridor_ranges) * (OBSTACLE - VEHICLE + 1) * 3 if corridor_context else 0
@@ -534,6 +541,11 @@ class SemanticPedalPolicy(nn.Module):
             features += (self.context_features(semantics, velocity),)
         return torch.cat(features, dim=1)
 
+    def steering_lane_pose(self, lane):
+        if self.steering_lane_readout is None:
+            return self.voxel_lane(lane)
+        return self.steering_lane_readout(self.voxel_lane.layers[:-1](lane))
+
     def input_features(self, geometry, semantics, speed, motion=None, brake_history=None, *, steering_angle_deg=None,
                        road_features=None, regenerative_decel_mps2=None, lane_pose=None, pedestrian_support=None):
         if self.pedal_speed is not None:
@@ -563,7 +575,12 @@ class SemanticPedalPolicy(nn.Module):
             features = torch.cat((features, regen), dim=1)
         if self.lane_pose_context:
             if self.voxel_lane is not None:
-                pose = self.voxel_lane(lane_volume(semantics))
+                lane = lane_volume(semantics)
+                if self.steering_lane_readout is None:
+                    pose = self.voxel_lane(lane)
+                else:
+                    latent = self.voxel_lane.layers[:-1](lane)
+                    pose = self.voxel_lane.layers[-1](latent)
             else:
                 if lane_pose is None:
                     raise ValueError("This driving policy requires a camera lane pose.")
@@ -572,16 +589,25 @@ class SemanticPedalPolicy(nn.Module):
         if self.crossing_lane is not None:
             crossing = self.crossing_lane.encoder(self.crossing_lane.evidence(semantics, pedestrian_support))
             features = torch.cat((features, crossing), dim=1)
+        if self.steering_lane_readout is not None:
+            # Keep the original lane pose in the context used by both pedal branches.
+            features = torch.cat((features, self.steering_lane_readout(latent)), dim=1)
         return features
 
     def speed_adjusted_logits(self, features, speed):
-        logits = self.head[2](self.head[1](self.head[0](features[:, :self.base_feature_count])))
+        context = features[:, :self.base_feature_count]
+        logits = self.head[2](self.head[1](self.head[0](context)))
+        steering = logits[:, :1]
+        if self.steering_lane_readout is not None:
+            steering_context = context.clone()
+            steering_context[:, -LANE_CONTROL_INPUTS:-3] = features[:, -3:]
+            steering = self.head[2](self.head[1](self.head[0](steering_context)))[:, :1]
         excess = (speed.reshape(-1, 1) - 1.).clamp_min(0.)
         pedals = logits[:, 1:] + self.pedal_speed(excess)
         if self.pedal_hazard is not None:
             correction = self.pedal_hazard(features[:, self.hazard_inputs])
             pedals = pedals + torch.cat((correction, -correction), dim=1)
-        return torch.cat((logits[:, :1], pedals), dim=1)
+        return torch.cat((steering, pedals), dim=1)
 
     def recovery_features(self, features, speed, pedal_logits):
         context = features[:, self.recovery_context_start:self.base_feature_count]
@@ -595,7 +621,8 @@ class SemanticPedalPolicy(nn.Module):
             recovery = self.recovery_features(features, speed, logits[:, 1:])
             correction = self.pedal_recovery(recovery)
             if self.crossing_lane is not None:
-                _, lane_correction = self.crossing_lane.estimates(features[:, self.base_feature_count:], recovery)
+                end = -3 if self.steering_lane_readout is not None else None
+                _, lane_correction = self.crossing_lane.estimates(features[:, self.base_feature_count:end], recovery)
                 correction = correction + lane_correction.unsqueeze(1)
             logits = logits + torch.cat((torch.zeros_like(correction), correction, -correction), dim=1)
         action = self.head[3](logits)
@@ -658,6 +685,7 @@ class SemanticDriver:
         road_context = payload.get("road_context")
         regen_context = payload.get("regen_context")
         lane_pose_context = payload.get("lane_pose_context")
+        steering_lane_readout = payload.get("steering_lane_readout")
         voxel_lane = lane_pose_context == VOXEL_LANE_CONTEXT
         self.voxel_ground_projection = payload.get("voxel_ground_projection", False)
         steering_limit = payload.get("steering_limit", 1.0)
@@ -690,6 +718,8 @@ class SemanticDriver:
                 or regen_context not in (None, REGEN_CONTEXT) or (regen_context and not steering_context)
                 or lane_pose_context not in (None, LANE_POSE_CONTEXT, VOXEL_LANE_CONTEXT)
                 or (lane_pose_context and (lane_steering or not steering_context or not regen_context))
+                or steering_lane_readout not in (None, STEERING_LANE_READOUT)
+                or (steering_lane_readout and not (voxel_lane and pedal_speed_context))
                 or self.voxel_ground_projection not in (True, False, "soft")
                 or (self.voxel_ground_projection and not (voxel_lane and motion_context))
                 or not 0 < steering_limit <= 1.0 or (steering_limit != 1.0 and not lane_pose_context)
@@ -742,6 +772,7 @@ class SemanticDriver:
                                           pedal_recovery_crossing=pedal_recovery_context == PEDAL_RECOVERY_CROSSING,
                                           pedal_recovery_phase=pedal_recovery_context == PEDAL_RECOVERY_PHASE,
                                           crossing_lane_context=crossing_lane_context is not None,
+                                          steering_lane_readout=steering_lane_readout is not None,
                                           ).to(self.device).eval()
         self.signed_pedals = pedal_decoding is not None
         self.policy.load_state_dict(payload["policy"])

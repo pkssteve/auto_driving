@@ -99,7 +99,11 @@ def rank_scores(scores, *, balance_routes=False):
 
 
 def write_checkpoint(payload, encoder, output):
-    payload["policy"].update({f"voxel_lane.{key}": weight for key, weight in encoder.state_dict().items()})
+    if payload.get("steering_lane_readout"):
+        payload["policy"].update({f"steering_lane_readout.{key}": weight
+                                  for key, weight in encoder.layers[-1].state_dict().items()})
+    else:
+        payload["policy"].update({f"voxel_lane.{key}": weight for key, weight in encoder.state_dict().items()})
     temporary = output.with_suffix(".pending")
     torch.save(payload, temporary)
     temporary.replace(output)
@@ -154,6 +158,11 @@ def main():
     source = driver.policy.voxel_lane
     if source is None:
         raise ValueError("The policy must have a trained 3D lane encoder.")
+    if driver.policy.steering_lane_readout is not None:
+        if not args.readout_only:
+            parser.error("Use --readout-only to preserve the shared lane feature layers in this checkpoint.")
+        source = deepcopy(source)
+        source.layers[-1].load_state_dict(driver.policy.steering_lane_readout.state_dict())
     hidden_lane_inputs = driver.policy.head[0].weight[:-LANE_CONTROL_HIDDEN, -LANE_CONTROL_INPUTS:-3]
     pedal_lane_inputs = driver.policy.head[2].weight[1:, -LANE_CONTROL_HIDDEN:]
     if torch.count_nonzero(hidden_lane_inputs) or torch.count_nonzero(pedal_lane_inputs):
@@ -260,7 +269,7 @@ def main():
             write_json(args.output / "training.json", report)
             print(row, flush=True)
 
-    selected = SemanticDriver(output, "cpu", load_perception=False).policy.voxel_lane
+    selected = SemanticDriver(output, "cpu", load_perception=False).policy.steering_lane_pose
     blind = {str(path): recorded_drive(path, annotations) for path in args.test_drive}
     report["test"] = {"before": evaluate(source, blind, scale), "after": evaluate(selected, blind, scale)}
     if args.evaluate_without_markings:
