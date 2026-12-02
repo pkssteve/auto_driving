@@ -60,6 +60,11 @@ def main():
     for name in ("training-native", "validation-native"):
         parser.add_argument(f"--{name}", type=Path, action="append", default=[])
     parser.add_argument("--steps", type=int, default=180)
+    components = parser.add_mutually_exclusive_group()
+    components.add_argument("--depth-row-only", action="store_true",
+                            help="Freeze the obstacle classifier and recalibrate only its projected distance.")
+    components.add_argument("--obstacle-score-only", action="store_true",
+                            help="Freeze distances and adjust the obstacle class score only.")
     args = parser.parse_args()
     if args.steps < 40:
         parser.error("Choose at least 40 refinement steps.")
@@ -107,41 +112,73 @@ def main():
                "validation_recordings": [str(path) for path in args.validation_recordings],
                "training_native": [str(path) for path in args.training_native],
                "validation_native": [str(path) for path in args.validation_native],
-               "held_native": str(args.held_native)}
+               "held_native": str(args.held_native), "depth_row_only": args.depth_row_only,
+               "obstacle_score_only": args.obstacle_score_only}
     start_metrics = validation_before["36"]
     capacity = max(1, round(.05 * start_metrics["unconfirmed_exact_voxels"]))
     best = None
-    for variant, label_scale, depth_scale in (("labels", 1.5, .35), ("depth", .6, 1.3), ("joint", 1., .7)):
+    frozen_rows = ()
+    if args.depth_row_only:
+        variants = (("depth-row-balanced", 0., 1., .25), ("depth-row-protected", 0., 1., .90))
+        frozen_rows = (0, 1)
+    elif args.obstacle_score_only:
+        variants = (("score-row-balanced", 1., 0., .40), ("score-row-protected", 1., 0., 1.25))
+        frozen_rows = (0, 2)
+    else:
+        variants = (("labels", 1.5, .35, .40), ("depth", .6, 1.3, .40), ("joint", 1., .7, .40))
+    for variant, label_scale, depth_scale, protection in variants:
         head.load_state_dict(start)
-        optimizer = torch.optim.AdamW(head.parameters(), lr=.00045, weight_decay=.001)
+        optimizer = torch.optim.AdamW(head.parameters(), lr=.00045, weight_decay=0. if frozen_rows else .001)
         generator = torch.Generator().manual_seed(58039)
         for step in range(1, args.steps + 1):
             random = ordinary[torch.randint(len(ordinary), (896,), generator=generator)]
             targeted = known[torch.randint(len(known), (384,), generator=generator)]
             sample = torch.cat((random, targeted))
             logits, adjustment = calibrator(features[sample], scores[sample], depth[sample])
-            target = labels[sample]
             focused = road_obstacle[sample]
-            weight = 1. + 3. * focused + 1. * (target == OBSTACLE)
-            label_loss = (F.cross_entropy(logits, target, reduction="none") * weight).sum() / weight.sum()
             valid = depth_valid[sample]
             error = F.smooth_l1_loss(adjustment[valid].log(), measured[sample][valid].log(), beta=.2)
             # Keep calibration on scenery and prior false detections close to the starting model.
             protect = ~focused
-            preserve = (logits[protect] - original_logits[sample][protect]).square().mean()
-            preserve = preserve + .15 * (adjustment[protect].log() - original_depth[sample][protect].log()).square().mean()
-            loss = label_scale * label_loss + depth_scale * error + .40 * preserve
+            if args.depth_row_only:
+                anchor = F.smooth_l1_loss(adjustment[protect].log(), original_depth[sample][protect].log(), beta=.1)
+                loss = error + protection * anchor
+            elif args.obstacle_score_only:
+                detached = logits.detach()
+                others = torch.cat((detached[:, :OBSTACLE], detached[:, OBSTACLE + 1:]), dim=-1).logsumexp(-1)
+                odds = logits[:, OBSTACLE] - others
+                target = (labels[sample] == OBSTACLE).float()
+                weight = 1. + 3. * focused
+                calibration = (F.binary_cross_entropy_with_logits(odds, target, reduction="none") * weight).sum() / weight.sum()
+                anchor = F.smooth_l1_loss(logits[protect, OBSTACLE], original_logits[sample][protect, OBSTACLE], beta=.1)
+                loss = calibration + protection * anchor
+            else:
+                target = labels[sample]
+                weight = 1. + 3. * focused + 1. * (target == OBSTACLE)
+                label_loss = (F.cross_entropy(logits, target, reduction="none") * weight).sum() / weight.sum()
+                preserve = (logits[protect] - original_logits[sample][protect]).square().mean()
+                preserve = preserve + .15 * (adjustment[protect].log() - original_depth[sample][protect].log()).square().mean()
+                loss = label_scale * label_loss + depth_scale * error + protection * preserve
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             optimizer.step()
             if step not in (args.steps // 2, args.steps):
                 continue
+            if frozen_rows:
+                assert all(torch.equal(value[list(frozen_rows)], start[name][list(frozen_rows)])
+                           for name, value in head.state_dict().items())
             evaluated = evaluate(driver, validation, corridor)
             metric = evaluated["36"]
             accepted = (metric["near_truth_voxels"] > start_metrics["near_truth_voxels"]
                         and metric["unconfirmed_exact_voxels"] <= start_metrics["unconfirmed_exact_voxels"] + capacity
                         and evaluated["72"]["near_truth_voxels"] >= validation_before["72"]["near_truth_voxels"])
+            if frozen_rows:
+                accepted &= metric["unsupported_beyond_one_voxel"] <= start_metrics["unsupported_beyond_one_voxel"]
             row = {"variant": variant, "step": step, "validation": evaluated, "accepted": accepted}
+            if frozen_rows:
+                changed_row, = (index for index in range(3) if index not in frozen_rows)
+                row["learned_component"] = {"row": changed_row, **{
+                    name: value[changed_row].tolist() for name, value in head.state_dict().items()}}
             results["rounds"].append(row)
             rank = (metric["near_truth_voxels"], -metric["unconfirmed_exact_voxels"])
             if accepted and (best is None or rank > best[0]):
