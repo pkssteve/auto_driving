@@ -35,13 +35,24 @@ def pedestrian_clearance_metrics(initial, trace):
     indices = [index for index, state in enumerate(previous)
                if abs(state["actor_lateral_m"]) <= 1.5 and state["actor_route_gap_m"] > 0]
     entry = previous[indices[0]] if indices else None
+    side = np.sign(initial["actor_lateral_m"])
+    far_side = [-state["actor_lateral_m"] * side if side else abs(state["actor_lateral_m"]) for state in previous]
+    crossing_exit = next((i for i in range(indices[0] + 1, len(previous)) if far_side[i] > 1.5), None) if indices else None
+    resumed = (next((i for i in range(crossing_exit, len(trace)) if trace[i]["requested"][1] > .05), None)
+               if crossing_exit is not None else None)
     return {
         "occupied_lane_ticks": len(indices),
         "occupied_lane_accelerator_ticks": sum(trace[index]["requested"][1] > .05 for index in indices),
         "occupied_lane_minimum_center_distance_m": min((previous[index]["center_distance_m"] for index in indices),
                                                        default=None),
+        "occupied_lane_maximum_brake": max((trace[index]["requested"][2] for index in indices), default=None),
+        "occupied_lane_mean_speed_mps": (sum(previous[index]["ego_speed_mps"] for index in indices) / len(indices)
+                                         if indices else None),
         "pedestrian_entry_ego_speed_mps": entry["ego_speed_mps"] if entry is not None else None,
         "pedestrian_entry_route_gap_m": entry["actor_route_gap_m"] if entry is not None else None,
+        "pre_occupancy_travel_m": entry["ego_progress_m"] - initial["ego_progress_m"] if entry is not None else None,
+        "occupied_lane_travel_m": trace[indices[-1]]["ego_progress_m"] - entry["ego_progress_m"] if indices else None,
+        "seconds_from_lane_exit_to_accelerator": (resumed - crossing_exit) * DT if resumed is not None else None,
     }
 
 
