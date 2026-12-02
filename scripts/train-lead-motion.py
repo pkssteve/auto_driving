@@ -33,7 +33,19 @@ class LeadMotion(nn.Module):
         return self.readout(torch.cat((current, signals[:, :1]), dim=1))
 
 
-def read_recording(folder, *, lateral_range=2.2):
+def align_previous_scene(previous, forward_displacement):
+    """Express the previous vehicle voxels in the current ego position."""
+    count, rows, columns = previous.shape
+    lateral_positions = 2 * (torch.arange(columns, dtype=previous.dtype) + .5) / columns - 1
+    forward_positions = 2 * (torch.arange(rows, dtype=previous.dtype) + .5) / rows - 1
+    offset = 2 * forward_displacement / (rows * VOXEL_EDGE[0])
+    lateral_grid = lateral_positions[None, None, :].expand(count, rows, columns)
+    forward_grid = (forward_positions[None, :, None] + offset[:, None, None]).expand_as(lateral_grid)
+    grid = torch.stack((lateral_grid, forward_grid), dim=-1)
+    return F.grid_sample(previous[:, None], grid, mode="bilinear", align_corners=False)[:, 0]
+
+
+def read_recording(folder, *, lateral_range=2.2, align_ego_motion=False):
     report = json.loads((folder / "report.json").read_text())
     with np.load(folder / "reconstructed.npz", allow_pickle=False) as source:
         ticks = source["ticks"]
@@ -48,6 +60,8 @@ def read_recording(folder, *, lateral_range=2.2):
     dt = torch.from_numpy(np.r_[0., np.diff(time)]).float()
     speed = torch.tensor([states[i]["ego_speed_mps"] for i in ticks])
     prior_speed = torch.cat((speed[:1], speed[:-1]))
+    if align_ego_motion:
+        previous = align_previous_scene(previous, .5 * (speed + prior_speed) * dt)
     telemetry = torch.stack((speed / 6., (speed - prior_speed) / 6., dt / .7), dim=1)
     range_m = torch.tensor([states[i]["actor_ego_forward_m"] for i in ticks])
     closure = speed - torch.tensor([states[i]["actor_speed_mps"] for i in ticks])
@@ -117,6 +131,8 @@ def main():
                         help="Include recordings with a lead center this far from the ego heading axis.")
     parser.add_argument("--lateral-jitter", type=int, default=0,
                         help="Shift both reconstructed scenes by this many lateral voxels during training.")
+    parser.add_argument("--align-ego-motion", action="store_true",
+                        help="Translate the prior vehicle voxels by ego motion measured between exposures.")
     args = parser.parse_args()
     paths = (*args.train_drive, *args.test_drive)
     if args.steps < 80 or len({name.resolve() for name in paths}) != len(paths):
@@ -128,8 +144,9 @@ def main():
     if not 0 <= args.lateral_jitter <= 4:
         parser.error("Use at most four lateral voxels of shift.")
     torch.set_num_threads(1)
-    fit = [read_recording(path, lateral_range=args.lateral_range) for path in args.train_drive]
-    tests = {str(path): read_recording(path, lateral_range=args.lateral_range) for path in args.test_drive}
+    observations = {"lateral_range": args.lateral_range, "align_ego_motion": args.align_ego_motion}
+    fit = [read_recording(path, **observations) for path in args.train_drive]
+    tests = {str(path): read_recording(path, **observations) for path in args.test_drive}
     if any(not len(data[0]) for data in (*fit, *tests.values())):
         parser.error("Every sequence must show the lead actor ahead of the ego vehicle.")
     training = tuple(torch.cat(column) for column in zip(*fit, strict=True))
@@ -138,7 +155,7 @@ def main():
     results = {"training_exposures": len(training[0]), "training_drives": [str(path) for path in args.train_drive],
                "selected_by_training_steps_only": args.steps, "variants": {}, "with_history_missing": {},
                "history_dropout": args.history_dropout, "lateral_range_m": args.lateral_range,
-               "lateral_jitter_voxels": args.lateral_jitter}
+               "lateral_jitter_voxels": args.lateral_jitter, "align_ego_motion": args.align_ego_motion}
     for temporal in ((True,) if args.history_dropout else (False, True)):
         torch.manual_seed(80290)
         rng = torch.Generator().manual_seed(80293)
@@ -168,6 +185,7 @@ def main():
             results["with_history_missing"][name] = {key: evaluate(model, without_history(value))
                                                        for key, value in tests.items()}
         torch.save({"architecture": "lead-motion-prototype-v1", "temporal": temporal,
+                    "align_ego_motion": args.align_ego_motion and temporal,
                     "weights": model.state_dict()}, args.output / f"{name}.pt")
         write_json(args.output / "training.json", results)
     print({key: {case: {metric: row[metric] for metric in ("range_mae_m", "closing_speed_mae_mps")}
