@@ -889,3 +889,5 @@ CARLA 코드와 에셋, LEAD 코드와 가중치는 각 배포처의 조건을 �
 [곡선 차단물 인식 실험](docs/experiments/2026-12-03-overnight-obstacle-perception.md)
 
 [새벽 실험 4 — 카메라 관측 누락](docs/experiments/2026-12-03-overnight-dropout.md)
+
+[새벽 실험 5 — 움직이는 앞차와 간격 유지](docs/experiments/2026-12-03-overnight-following.md)
