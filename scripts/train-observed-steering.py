@@ -234,6 +234,8 @@ def main():
                         help="Use a longer rollout and include continuous holding and early recovery in selection.")
     parser.add_argument("--late-offset-cost", type=float, default=0.,
                         help="Penalize squared lateral error after the first three seconds.")
+    parser.add_argument("--preserve-departures", action="store_true",
+                        help="Keep the initial departure count as an upper bound for each validation group.")
     parser.add_argument("--distance-profiles", action="store_true",
                         help="Replay each measured lane shape and observation error against distance travelled.")
     parser.add_argument("--pose-conditioned", action="store_true",
@@ -304,9 +306,11 @@ def main():
               "margin_cost": args.margin_cost, "steering_response": args.steering_response,
               "recovery_cost": args.recovery_cost, "horizon_ticks": env.horizon,
               "late_offset_cost": args.late_offset_cost,
+              "preserve_departures": args.preserve_departures,
               "independent_start_poses_m_deg": args.independent_start_poses,
               "distance_profiles": args.distance_profiles, "pose_conditioned": args.pose_conditioned}
     best = -np.inf
+    reference_departures = {}
     for index in range(args.rounds + 1):
         if index:
             agent.learn(35840, reset_num_timesteps=False)
@@ -314,9 +318,13 @@ def main():
                   for name, test in evaluators.items()}
         score = rank(scores, margin_weight=.25 if args.margin_cost else 0.,
                      continuous_hold=args.horizon_ticks is not None)
-        row = {"steps": agent.num_timesteps, "score": score, "evaluation": scores}
+        if index == 0:
+            reference_departures = {name: row["departures"] for name, row in scores.items()}
+        regressions = [name for name, row in scores.items() if row["departures"] > reference_departures[name]]
+        row = {"steps": agent.num_timesteps, "score": score, "evaluation": scores,
+               "departure_regressions": regressions}
         report["rounds"].append(row)
-        if score > best:
+        if score > best and (not args.preserve_departures or not regressions):
             best = score
             report["selected_steps"] = agent.num_timesteps
             voxel["save_steering_head"](agent.policy, state)

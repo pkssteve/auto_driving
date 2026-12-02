@@ -45,9 +45,13 @@ def main():
     for name in ("checkpoint", "dataset", "output"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--steps", type=int, default=540)
+    parser.add_argument("--temporal-weight", type=float, default=0.,
+                        help="Penalize abrupt signed-pedal changes between consecutive braking targets.")
     args = parser.parse_args()
     if args.steps < 60:
         parser.error("Choose at least 60 optimization steps.")
+    if not np.isfinite(args.temporal_weight) or args.temporal_weight < 0.:
+        parser.error("The temporal weight must be finite and nonnegative.")
     torch.set_num_threads(1)
     torch.manual_seed(41221)
     scripts = Path(__file__).parent
@@ -91,9 +95,19 @@ def main():
     brake, preserve = (mask.nonzero().flatten() for mask in (marked, ~marked))
     if not len(brake) or not len(preserve):
         parser.error("Training needs braking and preservation examples.")
+    neighboring = []
+    start = 0
+    for row in rows:
+        braking_mask = row[-2]
+        neighboring.append((braking_mask[:-1] & braking_mask[1:]).nonzero().flatten() + start)
+        start += len(braking_mask)
+    transitions = torch.cat(neighboring)
+    if args.temporal_weight and not len(transitions):
+        parser.error("Temporal training needs consecutive braking targets in a recording.")
     module = CrossingLaneResponse(context.shape[1])
     initial = {key: value.clone() for key, value in module.state_dict().items()}
-    file_fields = {"braking_ticks": len(brake), "preservation_ticks": len(preserve), "variants": []}
+    file_fields = {"braking_ticks": len(brake), "preservation_ticks": len(preserve),
+                   "temporal_weight": args.temporal_weight, "braking_transitions": len(transitions), "variants": []}
     args.output.mkdir(parents=True, exist_ok=False)
     payload["crossing_lane_context"] = CROSSING_LANE_CONTEXT
 
@@ -120,6 +134,14 @@ def main():
             error = (requested - goals[index]).square()
             weight = weights[index] * torch.where(marked[index], 2.2, preservation)
             loss = (weight * (.38 * gate_loss + 6. * error)).mean()
+            if args.temporal_weight:
+                earlier = transitions[torch.randint(len(transitions), (32,), generator=rng)]
+                consecutive = torch.cat((earlier, earlier + 1))
+                _, correction = module.estimates(module.encoder(maps[consecutive]), context[consecutive])
+                pedals = decode(raw[consecutive], offsets[consecutive] + correction)
+                before, after = pedals.chunk(2)
+                expected_change = goals[earlier + 1] - goals[earlier]
+                loss += args.temporal_weight * ((after - before - expected_change).square() * weights[earlier]).mean()
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             optimizer.step()
