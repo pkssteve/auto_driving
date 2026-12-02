@@ -41,6 +41,18 @@ def scene_maps(scene):
     return exposures[torch.from_numpy(mapping)]
 
 
+def without_first_occupied_exposure(sample):
+    """Hold the previous observation through one recorded crossing exposure."""
+    kind, telemetry, frames = sample
+    if kind != "pedestrian":
+        return None
+    occupied = (abs(telemetry["lateral"]) <= 1.5) & (telemetry["gap"] > 0.)
+    first = next((tick for tick in frames if tick and occupied[tick]), None)
+    if first is None:
+        return None
+    return kind, telemetry, {tick: frame for tick, frame in frames.items() if tick != first}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("checkpoint", "dataset", "output"):
@@ -52,6 +64,8 @@ def main():
                         help="Training lookahead for labelling an approaching crossing.")
     parser.add_argument("--approach-brake", type=float, default=.23,
                         help="Training brake target before the pedestrian reaches the lane.")
+    parser.add_argument("--train-missing-exposure", action="store_true",
+                        help="Augment crossings with one missing camera observation during occupancy.")
     args = parser.parse_args()
     if args.steps < 60:
         parser.error("Choose at least 60 optimization steps.")
@@ -77,6 +91,7 @@ def main():
     blend = driver.policy.pedal_recovery
     cases = json.loads(args.dataset.read_text())
     scenes, reference, rows = {}, {}, []
+    missing_exposure_examples = 0
 
     def add_sample(scene, replay, strength, preserve):
         inputs, raw, actions = replay
@@ -98,6 +113,11 @@ def main():
             if scene[0] == "pedestrian":
                 reflected = mirror(scene)
                 add_sample(reflected, tape["replay"](driver, reflected), .65 * weight, preserve)
+                if args.train_missing_exposure and not preserve:
+                    missing = without_first_occupied_exposure(scene)
+                    if missing is not None:
+                        add_sample(missing, tape["replay"](driver, missing), .75 * weight, False)
+                        missing_exposure_examples += 1
 
     if not rows:
         parser.error("Provide training recordings for crossing and preservation.")
@@ -118,6 +138,7 @@ def main():
     initial = {key: value.clone() for key, value in module.state_dict().items()}
     file_fields = {"braking_ticks": len(brake), "preservation_ticks": len(preserve),
                    "temporal_weight": args.temporal_weight, "braking_transitions": len(transitions),
+                   "missing_exposure_examples": missing_exposure_examples,
                    "anticipation_s": args.anticipation_s, "approach_brake": args.approach_brake, "variants": []}
     args.output.mkdir(parents=True, exist_ok=False)
     payload["crossing_lane_context"] = CROSSING_LANE_CONTEXT
