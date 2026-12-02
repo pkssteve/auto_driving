@@ -61,12 +61,13 @@ def physical_pedal(readout, hidden, raw, offsets):
 
 
 @torch.no_grad()
-def features(driver, sample, replay, maps):
+def features(driver, sample, replay, maps, *, train_response=False):
     recovery, raw, _ = (torch.from_numpy(array) for array in replay)
     policy = driver.policy
     crossing = policy.crossing_lane
     encoded = crossing.encoder(maps(sample))
-    hidden = crossing.response[:-1](torch.cat((encoded, recovery), dim=1))
+    inputs = torch.cat((encoded, recovery), dim=1)
+    hidden = inputs if train_response else crossing.response[:-1](inputs)
     return hidden, raw, policy.pedal_recovery(recovery).flatten()
 
 
@@ -102,6 +103,10 @@ def main():
                         help="Training-only accelerator target after the pedestrian is clear.")
     parser.add_argument("--readouts-only", action="store_true",
                         help="Record the fitted tensors and metrics without writing full checkpoints.")
+    parser.add_argument("--train-response", action="store_true",
+                        help="Train both existing crossing response layers and keep the camera encoder fixed.")
+    parser.add_argument("--also-occupied-omissions", action="store_true",
+                        help="Add omissions during lane occupancy in addition to approach omissions.")
     args = parser.parse_args()
     if args.steps < 60:
         parser.error("Choose at least 60 refinement steps.")
@@ -116,7 +121,8 @@ def main():
     driver = SemanticDriver(args.checkpoint, "cpu")
     if driver.policy.crossing_lane is None:
         parser.error("Use a trained lane-aware crossing checkpoint.")
-    readout = driver.policy.crossing_lane.response[-1]
+    response = driver.policy.crossing_lane.response
+    readout = response if args.train_response else response[-1]
     initial = {name: value.detach().clone() for name, value in readout.state_dict().items()}
     payload = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
     specs = json.loads(args.dataset.read_text())
@@ -129,9 +135,13 @@ def main():
         for count in (1, 2):
             if (missing := drop_crossing_exposures(original, count, lead_s=args.omission_lead_s)) is not None:
                 traces[label][str(count)] = missing
+            if args.also_occupied_omissions and args.omission_lead_s:
+                occupied_omissions = drop_crossing_exposures(original, count)
+                if occupied_omissions is not None and (missing is None or occupied_omissions[2].keys() != missing[2].keys()):
+                    traces[label][f"occupied-{count}"] = occupied_omissions
         if row["split"] != "train":
             continue
-        nominal_features = features(driver, original, nominal, maps)
+        nominal_features = features(driver, original, nominal, maps, train_response=args.train_response)
         with torch.no_grad():
             torch.testing.assert_close(physical_pedal(readout, *nominal_features), reference, atol=2e-6, rtol=0.)
         weight = torch.full_like(reference, float(row.get("weight", 1.)))
@@ -152,7 +162,8 @@ def main():
             replay = tape["replay"](driver, variant)
             otherwise = torch.from_numpy(replay[-1][:, 1] - replay[-1][:, 2])
             imitate = torch.where(marked, torch.minimum(reference, otherwise), otherwise)
-            training.append((*features(driver, variant, replay, maps), imitate, weight, marked, marked, released))
+            observed = features(driver, variant, replay, maps, train_response=args.train_response)
+            training.append((*observed, imitate, weight, marked, marked, released))
     if not training or not any(anchors.values()):
         parser.error("Provide training recordings with at least one observed crossing.")
 
@@ -174,7 +185,9 @@ def main():
     report = {"before": before, "rounds": [], "anchors": anchors, "missing_training_ticks": len(guide),
               "dataset": str(args.dataset), "omission_lead_s": args.omission_lead_s,
               "pre_entry_brake_s": args.pre_entry_brake_s,
-              "release_target": args.release_target, "release_training_ticks": len(release_guide)}
+              "release_target": args.release_target, "release_training_ticks": len(release_guide),
+              "train_entire_response": args.train_response,
+              "also_occupied_omissions": args.also_occupied_omissions}
     for label, pressure in (("consistency", False), ("yield", True)):
         readout.load_state_dict(initial)
         optimizer = torch.optim.AdamW(readout.parameters(), lr=.00025, weight_decay=.001)
@@ -192,7 +205,8 @@ def main():
                 goal = torch.where(released[selected], goal.clamp(min=args.release_target), goal)
             weight = weights[selected] * torch.where(missed[selected], 1.8, 1.)
             loss = (F.smooth_l1_loss(actions, goal, beta=.10, reduction="none") * weight).sum() / weight.sum()
-            loss += .012 * (readout.weight - initial["weight"]).square().mean()
+            loss += .012 * sum((parameter - initial[name]).square().mean()
+                               for name, parameter in readout.named_parameters() if name.endswith("weight"))
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             optimizer.step()
