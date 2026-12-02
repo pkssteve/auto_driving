@@ -115,10 +115,14 @@ def main():
     parser.add_argument('--rounds',type=int,default=2)
     parser.add_argument('--clear-lane-cost',type=float,default=0.,
                         help='Cost of unnecessary brake below 5.8 m/s on clear lane training recordings.')
+    parser.add_argument('--exploration-log-std',type=float,default=-1.25,
+                        help='Initial log standard deviation of the PPO brake-gate action.')
     if (args := parser.parse_args()).rounds < 1:
         parser.error('Choose at least one PPO round.')
     if not np.isfinite(args.clear_lane_cost) or args.clear_lane_cost < 0.:
         parser.error('The clear-lane cost must be finite and nonnegative.')
+    if not -5. <= args.exploration_log_std <= 2.:
+        parser.error('The initial exploration log standard deviation must be between -5 and 2.')
     torch.set_num_threads(1)
     torch.manual_seed(32913)
     scripts=Path(__file__).parent
@@ -154,7 +158,7 @@ def main():
     env=DummyVecEnv([lambda:CrossingGateReplay(tracks, clear_lane_cost=args.clear_lane_cost) for _ in range(8)])
     agent=PPO('MlpPolicy',env,seed=32913,device='cpu',n_steps=128,batch_size=256,n_epochs=5,
               learning_rate=.00020,gamma=.98,target_kl=.02,
-              policy_kwargs={'net_arch':{'pi':[],'vf':[48,32]},'log_std_init':-1.25})
+              policy_kwargs={'net_arch':{'pi':[],'vf':[48,32]},'log_std_init':args.exploration_log_std})
     head=branch.response[-1]
     with torch.no_grad():
         agent.policy.action_net.weight.copy_(head.weight[:1])
@@ -176,7 +180,8 @@ def main():
         return result
 
     results={'baseline':{name:score(name,actions) for name,actions in original.items()},'rounds':[],
-             'clear_lane_cost': args.clear_lane_cost, 'train_clear_lanes': sum(track.clear_lane for track in tracks)}
+             'clear_lane_cost': args.clear_lane_cost, 'train_clear_lanes': sum(track.clear_lane for track in tracks),
+             'exploration_log_std': args.exploration_log_std}
     try:
         for _ in range(args.rounds):
             agent.learn(12288,reset_num_timesteps=False)
