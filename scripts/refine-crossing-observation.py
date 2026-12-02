@@ -22,6 +22,18 @@ def crossing_window(telemetry, lead_s):
     return window
 
 
+def release_window(telemetry):
+    group = np.flatnonzero(crossing_window(telemetry, 0.))
+    release = np.zeros(len(telemetry["lateral"]), dtype=bool)
+    if len(group):
+        start = group[-1] + 1
+        end = start + round(1.5 / float(telemetry["dt_s"]))
+        release[start:end] = True
+        release &= (abs(telemetry["lateral"]) >= 1.9) & (telemetry["measured_speed_mps"] < 2.)
+        release &= (telemetry["gap"] > 0.) & (telemetry["gap"] < 19.)
+    return release
+
+
 def drop_crossing_exposures(sample, count, *, lead_s=0.):
     kind, telemetry, frames = sample
     if kind != "pedestrian":
@@ -86,11 +98,15 @@ def main():
                         help="Include this much time before a crossing in observation-dropout sampling.")
     parser.add_argument("--pre-entry-brake-s", type=float, default=0.,
                         help="Include imminent crossing ticks in the training-only brake objective.")
+    parser.add_argument("--release-target", type=float, default=0.,
+                        help="Training-only accelerator target after the pedestrian is clear.")
     args = parser.parse_args()
     if args.steps < 60:
         parser.error("Choose at least 60 refinement steps.")
     if not all(np.isfinite(value) and 0. <= value <= 2. for value in (args.omission_lead_s, args.pre_entry_brake_s)):
         parser.error("Choose lookahead intervals between zero and two seconds.")
+    if not 0. <= args.release_target <= 1.:
+        parser.error("The accelerator target must be between zero and one.")
     torch.set_num_threads(1)
     helper = Path(__file__).parent
     tape = runpy.run_path(str(helper / "train-pedal-recovery.py"))
@@ -121,24 +137,31 @@ def main():
         marked = (np.asarray(original[0] == "pedestrian") & crossing_window(data, args.pre_entry_brake_s)
                   & (data["gap"] > 0.) & (data["gap"] < 19.))
         marked = torch.from_numpy(marked)
+        released = torch.zeros_like(marked)
+        if args.release_target and original[0] == "pedestrian" and not row.get("preserve"):
+            released = torch.from_numpy(release_window(data))
         if row.get("preserve"):
             marked.zero_()
         anchors[label] = int(marked.sum())
-        training.append((*nominal_features, reference, weight, marked, torch.zeros_like(marked)))
+        training.append((*nominal_features, reference, weight, marked, torch.zeros_like(marked), released))
         for mode, variant in traces[label].items():
             if mode == "ordinary" or row.get("preserve"):
                 continue
             replay = tape["replay"](driver, variant)
             otherwise = torch.from_numpy(replay[-1][:, 1] - replay[-1][:, 2])
             imitate = torch.where(marked, torch.minimum(reference, otherwise), otherwise)
-            training.append((*features(driver, variant, replay, maps), imitate, weight, marked, marked))
+            training.append((*features(driver, variant, replay, maps), imitate, weight, marked, marked, released))
     if not training or not any(anchors.values()):
         parser.error("Provide training recordings with at least one observed crossing.")
 
-    hidden, raw, offsets, target, weights, occupied, missed = (torch.cat(column) for column in zip(*training, strict=True))
+    hidden, raw, offsets, target, weights, occupied, missed, released = (
+        torch.cat(column) for column in zip(*training, strict=True))
     guide = missed.nonzero().flatten()
     if not len(guide):
         parser.error("No eligible missing-exposure training ticks were found.")
+    release_guide = released.nonzero().flatten()
+    if args.release_target and not len(release_guide):
+        parser.error("Provide training recordings in which the pedestrian left the lane.")
     args.output.mkdir(parents=True, exist_ok=False)
 
     def evaluate():
@@ -148,7 +171,8 @@ def main():
     before = evaluate()
     report = {"before": before, "rounds": [], "anchors": anchors, "missing_training_ticks": len(guide),
               "dataset": str(args.dataset), "omission_lead_s": args.omission_lead_s,
-              "pre_entry_brake_s": args.pre_entry_brake_s}
+              "pre_entry_brake_s": args.pre_entry_brake_s,
+              "release_target": args.release_target, "release_training_ticks": len(release_guide)}
     for label, pressure in (("consistency", False), ("yield", True)):
         readout.load_state_dict(initial)
         optimizer = torch.optim.AdamW(readout.parameters(), lr=.00025, weight_decay=.001)
@@ -156,10 +180,14 @@ def main():
         for step in range(1, args.steps + 1):
             ordinary = torch.randint(len(target), (192,), generator=rng)
             selected = torch.cat((ordinary, guide[torch.randint(len(guide), (128,), generator=rng)]))
+            if len(release_guide):
+                selected = torch.cat((selected, release_guide[torch.randint(len(release_guide), (64,), generator=rng)]))
             actions = physical_pedal(readout, hidden[selected], raw[selected], offsets[selected])
             goal = target[selected]
             if pressure:
                 goal = torch.where(occupied[selected], goal.clamp(max=-.06), goal)
+            if len(release_guide):
+                goal = torch.where(released[selected], goal.clamp(min=args.release_target), goal)
             weight = weights[selected] * torch.where(missed[selected], 1.8, 1.)
             loss = (F.smooth_l1_loss(actions, goal, beta=.10, reduction="none") * weight).sum() / weight.sum()
             loss += .012 * (readout.weight - initial["weight"]).square().mean()
