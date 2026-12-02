@@ -1,0 +1,20 @@
+import numpy as np
+
+
+ROUTE_ANGLE_SCALE = 1.4
+MAX_SPEED = 6.0
+STOP_GAP_SCALE = 40.0
+STOP_MARGIN_M = 1.7
+STOP_BRAKING_GAIN = 2.5
+
+
+def stop_speed_limit(gap):
+    return np.minimum(MAX_SPEED, np.sqrt(STOP_BRAKING_GAIN * np.maximum(0, gap - STOP_MARGIN_M)))
+
+
+def route_steering(angle):
+    return np.clip(1.1 * angle, -1.0, 1.0)
+
+
+def navigation_steering(nav):
+    return route_steering(nav[..., 1] * ROUTE_ANGLE_SCALE)
