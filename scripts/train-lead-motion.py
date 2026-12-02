@@ -71,6 +71,18 @@ def augment(scenes, targets, rng):
     return scenes, targets
 
 
+def shift_laterally(scenes, maximum, rng):
+    shifts = torch.randint(-maximum, maximum + 1, (len(scenes),), generator=rng)
+    for offset in range(-maximum, maximum + 1):
+        if not offset:
+            continue
+        select = shifts == offset
+        block = scenes[select].roll(offset, dims=3)
+        edge = slice(None, offset) if offset > 0 else slice(offset, None)
+        block[:, :, :, edge] = 0
+        scenes[select] = block
+
+
 @torch.inference_mode()
 def evaluate(model, data):
     scene, signals, truth = data
@@ -103,6 +115,8 @@ def main():
                         help="Train only the temporal model and omit its previous exposure at the given rate.")
     parser.add_argument("--lateral-range", type=float, default=2.2,
                         help="Include recordings with a lead center this far from the ego heading axis.")
+    parser.add_argument("--lateral-jitter", type=int, default=0,
+                        help="Shift both reconstructed scenes by this many lateral voxels during training.")
     args = parser.parse_args()
     paths = (*args.train_drive, *args.test_drive)
     if args.steps < 80 or len({name.resolve() for name in paths}) != len(paths):
@@ -111,6 +125,8 @@ def main():
         parser.error("History dropout must be nonnegative and less than one.")
     if not 0. < args.lateral_range <= 9.:
         parser.error("Use a lead lateral range between zero and nine meters.")
+    if not 0 <= args.lateral_jitter <= 4:
+        parser.error("Use at most four lateral voxels of shift.")
     torch.set_num_threads(1)
     fit = [read_recording(path, lateral_range=args.lateral_range) for path in args.train_drive]
     tests = {str(path): read_recording(path, lateral_range=args.lateral_range) for path in args.test_drive}
@@ -121,17 +137,21 @@ def main():
     args.output.mkdir(parents=True, exist_ok=False)
     results = {"training_exposures": len(training[0]), "training_drives": [str(path) for path in args.train_drive],
                "selected_by_training_steps_only": args.steps, "variants": {}, "with_history_missing": {},
-               "history_dropout": args.history_dropout, "lateral_range_m": args.lateral_range}
+               "history_dropout": args.history_dropout, "lateral_range_m": args.lateral_range,
+               "lateral_jitter_voxels": args.lateral_jitter}
     for temporal in ((True,) if args.history_dropout else (False, True)):
         torch.manual_seed(80290)
         rng = torch.Generator().manual_seed(80293)
         history_rng = torch.Generator().manual_seed(80492)
+        lateral_rng = torch.Generator().manual_seed(80494)
         model = LeadMotion(temporal)
         optimizer = torch.optim.AdamW(model.parameters(), lr=.0016, weight_decay=.004)
         for _ in range(args.steps):
             index = torch.randint(len(training[0]), (64,), generator=rng)
             observations, signals, goals = (tensor[index] for tensor in training)
             observations, goals = augment(observations, goals, rng)
+            if args.lateral_jitter:
+                shift_laterally(observations, args.lateral_jitter, lateral_rng)
             if args.history_dropout:
                 omit = torch.rand(len(observations), generator=history_rng) < args.history_dropout
                 observations[omit, 1] = observations[omit, 0]
