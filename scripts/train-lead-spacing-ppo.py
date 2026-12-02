@@ -41,10 +41,12 @@ def acceleration(command, speed, propulsion_gain, brake_gain):
 class SpacingReplay(gym.Env):
     """Replay scene observations with speed and gap changes from the sampled action."""
 
-    def __init__(self, tracks, *, readout_scale=1., crossing_penalty=0.):
+    def __init__(self, tracks, *, readout_scale=1., crossing_penalty=0., restart_weight=0., clearance_weight=0.):
         self.tracks = tracks
         self.readout_scale = readout_scale
         self.crossing_penalty = crossing_penalty
+        self.restart_weight = restart_weight
+        self.clearance_weight = clearance_weight
         self.sampling = np.asarray([track.sampling_weight for track in tracks], dtype=np.float64)
         self.sampling /= self.sampling.sum()
         width = tracks[0].features.shape[1]
@@ -54,6 +56,8 @@ class SpacingReplay(gym.Env):
     def reset(self, *, seed=None, options=None):
         super().reset(seed=seed)
         self.track = self.tracks[self.np_random.choice(len(self.tracks), p=self.sampling)]
+        lead_speed = self.track.lead_speed
+        self.lead_resumed = np.maximum.accumulate(lead_speed < .25) & (lead_speed >= .5)
         self.tick = 0
         self.speed_error = 0.
         self.travel_error = 0.
@@ -85,9 +89,17 @@ class SpacingReplay(gym.Env):
             desired = 2.5 + .65 * speed + closing**2 / 5.
             deficit = min(10., max(0., desired - gap))
             reward -= .5 * deficit**2 + 2.0 * max(0., command) * deficit
+            if self.clearance_weight:
+                lost_clearance = max(0., min(track.gap[i], desired) - gap)
+                reward -= self.clearance_weight * (lost_clearance**2 + .5 * lost_clearance)
+                if gap < 5. and closing > .1:
+                    reward -= self.clearance_weight * max(0., command - max(.05, reference))
             if track.lead_speed[i] >= .5 and gap >= 4.5:
                 target = min(5., track.lead_speed[i] + .25 * max(0., gap - 6.))
-                reward -= .30 * max(0., target - speed)**2
+                weight = .30 + self.restart_weight * self.lead_resumed[i]
+                reward -= weight * max(0., target - speed)**2
+            if self.lead_resumed[i]:
+                info["distance_since_lead_resumed_m"] = speed * track.dt
             if gap < .4:
                 reward -= 12.
             info.update(gap_m=gap, closing_mps=closing)
@@ -162,28 +174,35 @@ def replay_score(scene, track, baseline, actions):
     return result
 
 
-def simulate_offsets(track, offsets):
+def simulate_offsets(track, offsets, *, crossing_penalty=0., restart_weight=0., clearance_weight=0.):
     """Evaluate fixed 3D replays using common sampled pedal gains."""
-    env = SpacingReplay([track])
-    rewards, gaps, close_ticks = [], [], []
+    env = SpacingReplay([track], crossing_penalty=crossing_penalty, restart_weight=restart_weight,
+                        clearance_weight=clearance_weight)
+    rewards, gaps, close_ticks, restart_distances = [], [], [], []
     for seed in (113, 347, 809):
         env.reset(seed=seed)
         total = 0.
         count = 0
         distances = []
+        after_restart = []
         for offset in offsets:
             _, reward, _, _, info = env.step([offset])
             total += reward
             if "gap_m" in info:
                 distances.append(info["gap_m"])
                 count += info["command"] > .05 and info["closing_mps"] > .1 and info["gap_m"] < 5.
+            if "distance_since_lead_resumed_m" in info:
+                after_restart.append(info["distance_since_lead_resumed_m"])
         rewards.append(total)
         if distances:
             gaps.append(min(distances))
             close_ticks.append(count)
+        if after_restart:
+            restart_distances.append(sum(after_restart))
     return {"mean_reward": float(np.mean(rewards)),
             "worst_bumper_gap_m": None if not gaps else float(min(gaps)),
             "mean_accelerator_at_short_gap_ticks": None if not close_ticks else float(np.mean(close_ticks)),
+            "mean_distance_since_lead_resumed_m": None if not restart_distances else float(np.mean(restart_distances)),
             "maximum_absolute_readout_delta": float(np.max(np.abs(offsets)))}
 
 
@@ -196,6 +215,10 @@ def main():
                         help="Scale the experimental readout adjustment before applying it to pedals.")
     parser.add_argument("--crossing-penalty", default=0., type=float,
                         help="Training reward penalty for accelerating into an occupied crossing.")
+    parser.add_argument("--restart-weight", default=0., type=float,
+                        help="Add speed recovery weight after a stopped lead resumes moving at a safe gap.")
+    parser.add_argument("--clearance-weight", default=0., type=float,
+                        help="Penalize losing useful clearance and adding acceleration at short closing gaps.")
     args = parser.parse_args()
     if args.rounds < 1:
         parser.error("Choose at least one PPO round.")
@@ -203,6 +226,10 @@ def main():
         parser.error("The readout scale must be above zero and at most one.")
     if not np.isfinite(args.crossing_penalty) or args.crossing_penalty < 0.:
         parser.error("The crossing penalty must be finite and non-negative.")
+    if not np.isfinite(args.restart_weight) or args.restart_weight < 0.:
+        parser.error("The restart weight must be finite and non-negative.")
+    if not np.isfinite(args.clearance_weight) or args.clearance_weight < 0.:
+        parser.error("The clearance weight must be finite and non-negative.")
     torch.set_num_threads(1)
     driver = SemanticDriver(args.checkpoint, "cpu")
     policy = driver.policy
@@ -224,8 +251,10 @@ def main():
     if any(not np.isfinite(track.sampling_weight) or track.sampling_weight <= 0. for track in training):
         parser.error("Specify positive finite sample weights.")
 
-    env = DummyVecEnv([lambda: SpacingReplay(training, readout_scale=args.readout_scale,
-                                            crossing_penalty=args.crossing_penalty) for _ in range(8)])
+    replay_reward = {"crossing_penalty": args.crossing_penalty, "restart_weight": args.restart_weight,
+                     "clearance_weight": args.clearance_weight}
+    env = DummyVecEnv([lambda: SpacingReplay(training, readout_scale=args.readout_scale, **replay_reward)
+                       for _ in range(8)])
     agent = PPO("MlpPolicy", env, seed=23349, device="cpu", n_steps=128, batch_size=256, n_epochs=5,
                 learning_rate=.0002, gamma=.98, target_kl=.025,
                 policy_kwargs={"net_arch": {"pi": [], "vf": [48, 32]}, "log_std_init": -2.})
@@ -240,9 +269,11 @@ def main():
 
     payload = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
     args.output.mkdir(parents=True, exist_ok=False)
-    baseline_model = {key: simulate_offsets(track, np.zeros(len(track.features))) for key, track in tracks.items()}
+    baseline_model = {key: simulate_offsets(track, np.zeros(len(track.features)), **replay_reward)
+                      for key, track in tracks.items()}
     result = {"baseline": score(baseline), "baseline_physics_replay": baseline_model, "rounds": [], "dataset": cases,
-              "readout_scale": args.readout_scale, "training_crossing_penalty": args.crossing_penalty}
+              "readout_scale": args.readout_scale, "training_crossing_penalty": args.crossing_penalty,
+              "training_restart_weight": args.restart_weight, "training_clearance_weight": args.clearance_weight}
     try:
         for _ in range(args.rounds):
             agent.learn(8192, reset_num_timesteps=False)
@@ -257,7 +288,7 @@ def main():
             with torch.no_grad():
                 for key, track in tracks.items():
                     offset = args.readout_scale * agent.policy.action_net(torch.from_numpy(track.features)).squeeze(1).numpy()
-                    physics[key] = simulate_offsets(track, offset)
+                    physics[key] = simulate_offsets(track, offset, **replay_reward)
             result["rounds"].append({"file": name, "steps": agent.num_timesteps, "metrics": measures,
                                      "physics_replay": physics})
             write_json(args.output / "training.json", result)
