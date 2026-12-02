@@ -25,6 +25,8 @@
 
 [12° 저태양 횡단과 차선 인코더 검증 결과](docs/experiments/2026-12-03-crossing-and-lane.md)
 
+[새벽 제동·조향 실험 1 결과](docs/experiments/2026-12-03-overnight-crossing-transfer.md)
+
 ## CPU에서 반복 실행
 
 Python 3.11과 uv를 사용합니다. 다음 설치는 Linux CPU 환경을 기준으로 합니다.
