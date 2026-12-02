@@ -198,7 +198,7 @@ def simulate(args, scenario, seed, name, driver, reference_start=None, recorded_
         if any(env.lane_start):
             initial.update(ego_heading_error_deg=env.staged_lane_heading, camera_alignment=env.first_camera_alignment)
         if reference_start is not None:
-            margins = {"ego_progress_m": 0.25, "ego_speed_mps": 0.30}
+            margins = {"ego_progress_m": args.match_start_progress_tolerance, "ego_speed_mps": 0.30}
             if driver is not None:
                 margins["ego_lateral_m"] = 0.10
                 if any(env.lane_start):
@@ -371,6 +371,8 @@ def main():
     parser.add_argument("--model", nargs=2, action="append", metavar=("LABEL", "PATH"))
     parser.add_argument("--references", action="store_true")
     parser.add_argument("--match-start-report", type=Path)
+    parser.add_argument("--match-start-progress-tolerance", type=float, default=.25,
+                        help="Maximum longitudinal start difference in meters for a paired drive.")
     parser.add_argument("--recorded-pedals", type=Path,
                         help="Replay a prior lane trial's pedals while using the model's steering.")
     parser.add_argument("--video", action="store_true")
@@ -407,6 +409,10 @@ def main():
         parser.error("--match-start-report requires either learned models or reference controllers.")
     if args.match_start_report and args.recorded_pedals:
         parser.error("--recorded-pedals already supplies the matched start.")
+    if not np.isfinite(args.match_start_progress_tolerance) or args.match_start_progress_tolerance <= 0:
+        parser.error("The start progress tolerance must be finite and positive.")
+    if args.match_start_progress_tolerance != .25 and not args.match_start_report:
+        parser.error("A custom start progress tolerance needs --match-start-report.")
     if args.recorded_pedals and (args.scenario != ["lane"] or args.references or args.steering != "policy"):
         parser.error("--recorded-pedals requires a learned steering policy in a lane-only trial.")
     if args.pedestrian_release_delay is not None and (not args.pedestrian_conflict
@@ -506,6 +512,8 @@ def main():
                     "capture_only_rendering": args.capture_only_rendering,
                     "fixed_camera_exposure": args.fixed_camera_exposure,
                     "matched_live_start": str(args.match_start_report) if args.match_start_report else None,
+                    "matched_start_progress_tolerance_m": (args.match_start_progress_tolerance
+                                                          if args.match_start_report or args.recorded_pedals else None),
                     "recorded_pedals": str(args.recorded_pedals) if args.recorded_pedals else None,
                 })
 
