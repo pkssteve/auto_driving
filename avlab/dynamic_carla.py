@@ -13,6 +13,18 @@ from avlab.longitudinal import speed_control_pedals
 from avlab.route_control import MAX_SPEED, route_steering
 
 
+def planar_box_clearance(first, second, angles):
+    """Return a lower bound on the distance between two horizontally projected vehicle boxes."""
+    yaw = np.deg2rad(angles)
+    longitudinal = np.stack((np.cos(yaw), np.sin(yaw)))
+    lateral = np.stack((-np.sin(yaw), np.cos(yaw)))
+    axes = np.concatenate((longitudinal, lateral), axis=1)
+    a = np.asarray([(p.x, p.y) for p in first]) @ axes
+    b = np.asarray([(p.x, p.y) for p in second]) @ axes
+    separation = np.maximum(b.min(0) - a.max(0), a.min(0) - b.max(0))
+    return float(max(0., separation.max()))
+
+
 class MovingHazardEnv(CarlaEnv):
     def __init__(self, args, scenario):
         super().__init__(getattr(args, "town", "Town04"), scenario, port=args.port, horizon=800,
@@ -284,7 +296,14 @@ class MovingHazardEnv(CarlaEnv):
                         "actor_ego_forward_m": separation.dot(forward),
                         "actor_ego_lateral_m": separation.dot(ego_transform.get_right_vector())}
         if self.current_scenario == "lead":
-            ego_front = max(point.dot(forward) for point in self.ego.bounding_box.get_world_vertices(ego_transform))
-            lead_rear = min(point.dot(forward) for point in self.hazard.bounding_box.get_world_vertices(transform))
+            ego_box, lead_box = self.ego.bounding_box, self.hazard.bounding_box
+            ego_vertices = ego_box.get_world_vertices(ego_transform)
+            lead_vertices = lead_box.get_world_vertices(transform)
+            ego_front = max(point.dot(forward) for point in ego_vertices)
+            lead_rear = min(point.dot(forward) for point in lead_vertices)
             measurements["bumper_gap_m"] = lead_rear - ego_front
+            measurements["planar_box_clearance_lower_bound_m"] = planar_box_clearance(
+                ego_vertices, lead_vertices,
+                (ego_transform.rotation.yaw + ego_box.rotation.yaw, transform.rotation.yaw + lead_box.rotation.yaw),
+            )
         return measurements

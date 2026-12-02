@@ -61,6 +61,8 @@ def lead_following_metrics(initial, trace):
     states = [initial, *trace]
     comparable = [abs(state["actor_lateral_m"] - state["ego_lateral_m"]) <= 1.5 for state in states]
     gaps = [state["bumper_gap_m"] for state, near in zip(states, comparable, strict=True) if near]
+    clearances = [state["planar_box_clearance_lower_bound_m"] for state in states
+                  if "planar_box_clearance_lower_bound_m" in state]
     time_to_contact = [max(0., state["bumper_gap_m"]) / (state["ego_speed_mps"] - state["actor_speed_mps"])
                        for state, near in zip(states, comparable, strict=True)
                        if near and state["ego_speed_mps"] - state["actor_speed_mps"] > .1]
@@ -74,6 +76,7 @@ def lead_following_metrics(initial, trace):
                       for state, row, near in zip(states[:-1], trace, comparable[:-1], strict=True))
     return {
         "minimum_bumper_gap_m": min(gaps, default=None),
+        "minimum_planar_box_clearance_lower_bound_m": min(clearances, default=None),
         "minimum_time_to_contact_s": min(time_to_contact, default=None),
         "accelerator_while_closing_at_short_gap_ticks": accelerator,
         "lead_stopped_s": None if stopped is None else stopped * DT,
