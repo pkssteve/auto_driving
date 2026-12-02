@@ -133,7 +133,7 @@ def capture(env, targets, *, attach_group, read_group):
         requests = [(modality, mount) for modality in ("rgb", "depth", "semantic_segmentation") for mount in group]
         sensors = []
         try:
-            attach_group(env, requests, sensors)
+            attach_group(env, requests, sensors, fixed_exposure=env.fixed_camera_exposure)
             rgb, depth, tags = [], [], []
             for transform, record in targets:
                 env.ego.set_transform(transform)
@@ -187,6 +187,7 @@ def main():
                               lane_road=report.get("lane_road"), event_ticks=report["event_ticks"],
                               lane_runway_m=report.get("lane_runway_m"),
                               pedestrian_release_delay=None, capture_only_rendering=False,
+                              fixed_camera_exposure=report.get("fixed_camera_exposure", False),
                               camera_every=round(report["camera_period_s"] / DT))
     env = MovingHazardEnv(options, episode["scenario"])
     try:
@@ -205,6 +206,7 @@ def main():
         write_json(args.output / "capture.json", {"seed": episode["seed"], "dt_s": DT,
                                                 "scenario": episode["scenario"], "town": options.town,
                                                 "capture_mode": "projected_pose" if args.projected_poses else "action_replay",
+                                                "fixed_camera_exposure": options.fixed_camera_exposure,
                                                 "cameras": [mount.name for mount in MOUNTS],
                                                 "poses": [row for _, row in targets]})
     finally:

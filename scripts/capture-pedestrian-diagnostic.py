@@ -10,7 +10,7 @@ from queue import Empty, Queue
 import carla
 import numpy as np
 
-from avlab.camera_rig import CAMERA_RIGS, DEPTH_STRIDE, IMAGE_SHAPE, MODEL_Y_2025
+from avlab.camera_rig import CAMERA_RIGS, DEPTH_STRIDE, IMAGE_SHAPE, MODEL_Y_2025, configure_fixed_exposure
 from avlab.carla_env import CarlaEnv, metric_depth_cm
 
 MOUNTS = tuple(mount for mount in CAMERA_RIGS[MODEL_Y_2025] if mount.exterior)
@@ -76,7 +76,7 @@ def place(env, stage):
     }
 
 
-def attach_group(env, requests, sensors):
+def attach_group(env, requests, sensors, *, fixed_exposure=False):
     library = env.world.get_blueprint_library()
     for modality, mount in requests:
         bp = library.find(f"sensor.camera.{modality}")
@@ -86,6 +86,8 @@ def attach_group(env, requests, sensors):
         bp.set_attribute("sensor_tick", "0.15")
         if modality == "rgb":
             bp.set_attribute("motion_blur_intensity", "0.0")
+            if fixed_exposure:
+                configure_fixed_exposure(bp)
         pose = carla.Transform(carla.Location(x=mount.x, y=mount.y, z=mount.z),
                                carla.Rotation(pitch=mount.pitch, yaw=mount.yaw))
         actor = env.world.spawn_actor(bp, pose, attach_to=env.ego)
