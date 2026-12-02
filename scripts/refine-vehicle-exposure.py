@@ -96,7 +96,16 @@ def main():
         parser.add_argument(f"--{name}", type=Path, required=True)
     for name in ("train-archive", "validation-archive"):
         parser.add_argument(f"--{name}", type=Path, required=True, action="append")
+    parser.add_argument("--validation-scale", type=float, action="append",
+                        help="Test this fraction of a learned update against validation archives.")
+    parser.add_argument("--vehicle-positive-weight", type=float, default=1.,
+                        help="Weight positive vehicle pixels during training.")
     args = parser.parse_args()
+    scales = args.validation_scale or [1.]
+    if not all(0. < scale <= 1. for scale in scales):
+        parser.error("Use validation update fractions above zero and at most one.")
+    if not np.isfinite(args.vehicle_positive_weight) or args.vehicle_positive_weight <= 0.:
+        parser.error("Use a finite positive weight for vehicle pixels.")
     chosen = (*args.train_archive, *args.validation_archive)
     if len({path.resolve() for path in chosen}) != len(chosen):
         parser.error("Training and validation archives must be separate.")
@@ -138,6 +147,7 @@ def main():
     reference = {name: evaluate(scene, head, samples, corridor) for name, samples in tests.items()}
     result = {"baseline": reference, "rounds": [], "selected": None, "training_exposures": len(train),
               "validation_exposures": len(validation), "screening_exposures": len(matched),
+              "validation_scales": scales, "vehicle_positive_weight": args.vehicle_positive_weight,
               "train_archives": [str(p) for p in args.train_archive],
               "validation_archives": [str(p) for p in args.validation_archive]}
     choice, score = None, -float("inf")
@@ -155,7 +165,8 @@ def main():
                               for pool, count in zip((positive, negative, preserved), (384, 896, 256), strict=True))
             indices = torch.cat((pos, neg))
             scores = head(hidden[indices]).flatten() + bias[indices]
-            aligned = F.binary_cross_entropy_with_logits(scores, target[indices].float())
+            aligned = F.binary_cross_entropy_with_logits(
+                scores, target[indices].float(), pos_weight=scores.new_tensor(args.vehicle_positive_weight))
             preserve = F.binary_cross_entropy_with_logits(head(hidden[keep]).flatten() + bias[keep], prior[keep])
             loss = aligned + .55 * preserve
             optimizer.zero_grad(set_to_none=True)
@@ -163,23 +174,28 @@ def main():
             optimizer.step()
             if step not in (150, 300):
                 continue
-            values = {name: evaluate(scene, head, samples, corridor) for name, samples in tests.items()}
-            proposed = values["darkened"]
-            original_values = reference["darkened"]
-            ordinary = values["normal"]
-            original_normal = reference["normal"]
-            qualifies = (ordinary["near_matches"] >= original_normal["near_matches"]
-                         and ordinary["unsupported"] <= original_normal["unsupported"] + 1
-                         and proposed["near_matches"] >= original_values["near_matches"]
-                         and proposed["unsupported"] < original_values["unsupported"])
-            row = {"variant": label, "step": step, "scores": values, "qualified": qualifies}
-            result["rounds"].append(row)
-            quality = original_values["unsupported"] - proposed["unsupported"]
-            if qualifies and quality > score:
-                choice, score = {k: value.detach().clone() for k, value in head.state_dict().items()}, quality
-                result["selected"] = {"variant": label, "step": step}
+            trained = {name: value.detach().clone() for name, value in head.state_dict().items()}
+            for scale in scales:
+                blended = {name: torch.lerp(start[name], value, scale) for name, value in trained.items()}
+                head.load_state_dict(blended)
+                values = {name: evaluate(scene, head, samples, corridor) for name, samples in tests.items()}
+                proposed = values["darkened"]
+                original_values = reference["darkened"]
+                ordinary = values["normal"]
+                original_normal = reference["normal"]
+                qualifies = (ordinary["near_matches"] >= original_normal["near_matches"]
+                             and ordinary["unsupported"] <= original_normal["unsupported"] + 1
+                             and proposed["near_matches"] >= original_values["near_matches"]
+                             and proposed["unsupported"] < original_values["unsupported"])
+                row = {"variant": label, "step": step, "scale": scale, "scores": values, "qualified": qualifies}
+                result["rounds"].append(row)
+                quality = original_values["unsupported"] - proposed["unsupported"]
+                if qualifies and quality > score:
+                    choice, score = blended, quality
+                    result["selected"] = {"variant": label, "step": step, "scale": scale}
+                print(row, flush=True)
+            head.load_state_dict(trained)
             write_json(args.output / "training.json", result)
-            print(row, flush=True)
     if choice is not None:
         with torch.no_grad():
             original.weight[:1].copy_(choice["weight"])
