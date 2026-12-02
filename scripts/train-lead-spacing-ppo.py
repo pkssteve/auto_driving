@@ -29,6 +29,7 @@ class ReplayTrack(NamedTuple):
     lead_speed: np.ndarray
     dt: float
     sampling_weight: float
+    crossing_occupied: np.ndarray
 
 
 def acceleration(command, speed, propulsion_gain, brake_gain):
@@ -40,8 +41,10 @@ def acceleration(command, speed, propulsion_gain, brake_gain):
 class SpacingReplay(gym.Env):
     """Replay scene observations with speed and gap changes from the sampled action."""
 
-    def __init__(self, tracks):
+    def __init__(self, tracks, *, readout_scale=1., crossing_penalty=0.):
         self.tracks = tracks
+        self.readout_scale = readout_scale
+        self.crossing_penalty = crossing_penalty
         self.sampling = np.asarray([track.sampling_weight for track in tracks], dtype=np.float64)
         self.sampling /= self.sampling.sum()
         width = tracks[0].features.shape[1]
@@ -61,7 +64,7 @@ class SpacingReplay(gym.Env):
 
     def step(self, action):
         track, i = self.track, self.tick
-        offset = float(action[0])
+        offset = self.readout_scale * float(action[0])
         command = float(np.interp(offset, OFFSETS, track.commands[i]))
         reference = track.reference[i]
         command_change = command - reference
@@ -73,6 +76,8 @@ class SpacingReplay(gym.Env):
         self.travel_error += track.dt * self.speed_error
 
         reward = -2.5 * command_change**2 - 1.2 * (command_change - self.last_command_change)**2 - .10 * offset**2
+        if track.crossing_occupied[i]:
+            reward -= self.crossing_penalty * max(0., command - .05)
         info = {"speed_mps": speed, "command": command}
         if np.isfinite(track.gap[i]):
             gap = track.gap[i] - self.travel_error
@@ -117,6 +122,9 @@ def track_from_scene(case, scene, replay, policy, scene_maps):
     torch.testing.assert_close(commands[:, len(offsets) // 2], reference, rtol=0., atol=2e-6)
 
     gap = np.full(len(recovery), np.inf)
+    occupied = np.zeros(len(recovery), dtype=bool)
+    if case["kind"] == "pedestrian":
+        occupied = (data["gap"] > 0.) & (np.abs(data["lateral"]) <= 1.5)
     if case["kind"] == "lead":
         report = json.loads((Path(case["folder"]) / "report.json").read_text())
         matches = [episode for episode in report["results"]
@@ -128,7 +136,7 @@ def track_from_scene(case, scene, replay, policy, scene_maps):
         comparable = [abs(row["actor_lateral_m"] - row["ego_lateral_m"]) <= 1.5 for row in states]
         gap = np.where(comparable, gap, np.inf)
     return ReplayTrack(hidden.numpy(), commands.numpy(), reference.numpy(), data["measured_speed_mps"],
-                       gap, data["actor_speed"], float(data["dt_s"]), float(case.get("weight", 1.)))
+                       gap, data["actor_speed"], float(data["dt_s"]), float(case.get("weight", 1.)), occupied)
 
 
 def replay_score(scene, track, baseline, actions):
@@ -184,9 +192,17 @@ def main():
     for name in ("checkpoint", "dataset", "output"):
         parser.add_argument(f"--{name}", required=True, type=Path)
     parser.add_argument("--rounds", default=3, type=int)
+    parser.add_argument("--readout-scale", default=1., type=float,
+                        help="Scale the experimental readout adjustment before applying it to pedals.")
+    parser.add_argument("--crossing-penalty", default=0., type=float,
+                        help="Training reward penalty for accelerating into an occupied crossing.")
     args = parser.parse_args()
     if args.rounds < 1:
         parser.error("Choose at least one PPO round.")
+    if not 0. < args.readout_scale <= 1.:
+        parser.error("The readout scale must be above zero and at most one.")
+    if not np.isfinite(args.crossing_penalty) or args.crossing_penalty < 0.:
+        parser.error("The crossing penalty must be finite and non-negative.")
     torch.set_num_threads(1)
     driver = SemanticDriver(args.checkpoint, "cpu")
     policy = driver.policy
@@ -208,7 +224,8 @@ def main():
     if any(not np.isfinite(track.sampling_weight) or track.sampling_weight <= 0. for track in training):
         parser.error("Specify positive finite sample weights.")
 
-    env = DummyVecEnv([lambda: SpacingReplay(training) for _ in range(8)])
+    env = DummyVecEnv([lambda: SpacingReplay(training, readout_scale=args.readout_scale,
+                                            crossing_penalty=args.crossing_penalty) for _ in range(8)])
     agent = PPO("MlpPolicy", env, seed=23349, device="cpu", n_steps=128, batch_size=256, n_epochs=5,
                 learning_rate=.0002, gamma=.98, target_kl=.025,
                 policy_kwargs={"net_arch": {"pi": [], "vf": [48, 32]}, "log_std_init": -2.})
@@ -224,13 +241,14 @@ def main():
     payload = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
     args.output.mkdir(parents=True, exist_ok=False)
     baseline_model = {key: simulate_offsets(track, np.zeros(len(track.features))) for key, track in tracks.items()}
-    result = {"baseline": score(baseline), "baseline_physics_replay": baseline_model, "rounds": [], "dataset": cases}
+    result = {"baseline": score(baseline), "baseline_physics_replay": baseline_model, "rounds": [], "dataset": cases,
+              "readout_scale": args.readout_scale, "training_crossing_penalty": args.crossing_penalty}
     try:
         for _ in range(args.rounds):
             agent.learn(8192, reset_num_timesteps=False)
             with torch.no_grad():
-                final.weight.copy_(frozen_weight + agent.policy.action_net.weight)
-                final.bias.copy_(frozen_bias + agent.policy.action_net.bias)
+                final.weight.copy_(frozen_weight + args.readout_scale * agent.policy.action_net.weight)
+                final.bias.copy_(frozen_bias + args.readout_scale * agent.policy.action_net.bias)
             name = f"round-{agent.num_timesteps}.pt"
             payload["policy"] = policy.state_dict()
             torch.save(payload, args.output / name)
@@ -238,7 +256,7 @@ def main():
             physics = {}
             with torch.no_grad():
                 for key, track in tracks.items():
-                    offset = agent.policy.action_net(torch.from_numpy(track.features)).squeeze(1).numpy()
+                    offset = args.readout_scale * agent.policy.action_net(torch.from_numpy(track.features)).squeeze(1).numpy()
                     physics[key] = simulate_offsets(track, offset)
             result["rounds"].append({"file": name, "steps": agent.num_timesteps, "metrics": measures,
                                      "physics_replay": physics})

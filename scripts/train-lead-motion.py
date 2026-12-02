@@ -133,6 +133,8 @@ def main():
                         help="Shift both reconstructed scenes by this many lateral voxels during training.")
     parser.add_argument("--align-ego-motion", action="store_true",
                         help="Translate the prior vehicle voxels by ego motion measured between exposures.")
+    parser.add_argument("--balance-drives", action="store_true",
+                        help="Give each training drive equal sampling weight regardless of its exposure count.")
     args = parser.parse_args()
     paths = (*args.train_drive, *args.test_drive)
     if args.steps < 80 or len({name.resolve() for name in paths}) != len(paths):
@@ -150,12 +152,15 @@ def main():
     if any(not len(data[0]) for data in (*fit, *tests.values())):
         parser.error("Every sequence must show the lead actor ahead of the ego vehicle.")
     training = tuple(torch.cat(column) for column in zip(*fit, strict=True))
+    exposure_weights = (torch.cat([torch.full((len(data[0]),), 1 / len(data[0])) for data in fit])
+                        if args.balance_drives else None)
     units = training[-1].new_tensor([12., 5.])
     args.output.mkdir(parents=True, exist_ok=False)
     results = {"training_exposures": len(training[0]), "training_drives": [str(path) for path in args.train_drive],
                "selected_by_training_steps_only": args.steps, "variants": {}, "with_history_missing": {},
                "history_dropout": args.history_dropout, "lateral_range_m": args.lateral_range,
-               "lateral_jitter_voxels": args.lateral_jitter, "align_ego_motion": args.align_ego_motion}
+               "lateral_jitter_voxels": args.lateral_jitter, "align_ego_motion": args.align_ego_motion,
+               "balance_drives": args.balance_drives}
     for temporal in ((True,) if args.history_dropout else (False, True)):
         torch.manual_seed(80290)
         rng = torch.Generator().manual_seed(80293)
@@ -164,7 +169,8 @@ def main():
         model = LeadMotion(temporal)
         optimizer = torch.optim.AdamW(model.parameters(), lr=.0016, weight_decay=.004)
         for _ in range(args.steps):
-            index = torch.randint(len(training[0]), (64,), generator=rng)
+            index = (torch.randint(len(training[0]), (64,), generator=rng) if exposure_weights is None else
+                     torch.multinomial(exposure_weights, 64, replacement=True, generator=rng))
             observations, signals, goals = (tensor[index] for tensor in training)
             observations, goals = augment(observations, goals, rng)
             if args.lateral_jitter:
