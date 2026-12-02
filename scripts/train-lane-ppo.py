@@ -42,10 +42,14 @@ class LaneDynamics(VecEnv):
     def __init__(self, count, seed, *, period=None, evaluation=False, steer_cost=.26, change_cost=.21,
                  steering_limit=1.0, reference_cost=0.0, horizon=HORIZON, margin_cost=0.0,
                  steering_response_range=(.36, .90), recovery_cost=0.0, independent_start_poses=None,
-                 late_offset_cost=0.0, exposure_dropout=0.0):
+                 late_offset_cost=0.0, exposure_dropout=0.0, exposure_dropout_burst=1):
         self.rng = np.random.default_rng(seed)
         self.exposure_rng = np.random.default_rng(np.random.SeedSequence([seed, 7303]))
         self.exposure_dropout = exposure_dropout
+        self.dropout_burst = exposure_dropout_burst
+        if self.dropout_burst < 1 or (self.dropout_burst > 1
+                                      and self.exposure_dropout > self.dropout_burst / (self.dropout_burst + 1)):
+            raise ValueError("A missing-exposure burst requires a valid rate and a positive length.")
         self.missing_exposures = np.zeros((horizon + 1, count), dtype=bool)
         self.period = period
         self.evaluation = evaluation
@@ -99,10 +103,28 @@ class LaneDynamics(VecEnv):
         self.lateral_bias[mask] = self.rng.normal(0, .055, count)
         self.heading_bias[mask] = self.rng.normal(0, .014, count)
         self.exposure_period[mask] = self.period or self.rng.choice([5, 7, 10, 14], count)
-        if self.exposure_dropout:
-            self.missing_exposures[1:, mask] = self.exposure_rng.random((self.horizon, count)) < self.exposure_dropout
+        self._sample_missing_exposures(mask, count)
         for state in (self.wheel, self.steer, self.regen, self.ticks, self.travelled_m, self.rewards):
             state[mask] = 0
+
+    def _sample_missing_exposures(self, mask, count):
+        if not self.exposure_dropout:
+            return
+        if self.dropout_burst == 1:
+            self.missing_exposures[1:, mask] = self.exposure_rng.random((self.horizon, count)) < self.exposure_dropout
+            return
+        self.missing_exposures[1:, mask] = False
+        active = np.flatnonzero(mask)
+        periods = self.exposure_period[mask]
+        probability = self.exposure_dropout / (self.dropout_burst * (1. - self.exposure_dropout))
+        remaining = np.zeros(count, dtype=int)
+        for exposure in range(1, self.horizon // periods.min() + 1):
+            started = (remaining == 0) & (self.exposure_rng.random(count) < probability)
+            remaining[started] = self.dropout_burst + 1
+            scheduled = exposure * periods
+            lost = (remaining > 1) & (scheduled <= self.horizon)
+            self.missing_exposures[scheduled[lost], active[lost]] = True
+            remaining = (remaining - 1).clip(min=0)
 
     def _fresh_exposures(self):
         return (self.ticks % self.exposure_period == 0) & ~self.missing_exposures[self.ticks, np.arange(self.num_envs)]

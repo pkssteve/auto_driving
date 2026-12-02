@@ -251,6 +251,10 @@ def main():
                         help="Probability of keeping the previous reconstructed lane observation at a scheduled exposure.")
     parser.add_argument("--validation-exposure-dropout", type=float, default=0.,
                         help="Add validation rollouts with the stated probability of a missed exposure.")
+    parser.add_argument("--exposure-dropout-burst", type=int, default=1,
+                        help="Number of consecutive observations omitted per training interruption.")
+    parser.add_argument("--validation-dropout-burst", type=int, action="append", default=[],
+                        help="Also validate omissions in bursts of this length.")
     args = parser.parse_args()
     paths = [path.resolve() for path in (*args.train_drive, *args.validation_drive)]
     if args.rounds < 1 or len(set(paths)) != len(paths):
@@ -261,6 +265,10 @@ def main():
         parser.error("The steering response range must be positive, ordered, and at most one.")
     if not all(0. <= probability < 1. for probability in (args.exposure_dropout, args.validation_exposure_dropout)):
         parser.error("Exposure dropout probabilities must be nonnegative and less than one.")
+    if args.exposure_dropout_burst < 1 or any(length < 2 for length in args.validation_dropout_burst):
+        parser.error("Use a positive training burst length and validation burst lengths of at least two.")
+    if args.validation_dropout_burst and not args.validation_exposure_dropout:
+        parser.error("Validation burst comparisons require a nonzero validation dropout rate.")
     if args.pose_conditioned and not args.distance_profiles:
         parser.error("--pose-conditioned requires --distance-profiles.")
 
@@ -304,6 +312,7 @@ def main():
                    change_cost=.40, margin_cost=args.margin_cost, recovery_cost=args.recovery_cost,
                    late_offset_cost=args.late_offset_cost,
                    exposure_dropout=args.exposure_dropout,
+                   exposure_dropout_burst=args.exposure_dropout_burst,
                    steering_response_range=args.steering_response, **dynamics_options)
     agent = PPO(lab["BoundedSteering"], env, seed=4827, n_steps=112, batch_size=224, n_epochs=4,
                 learning_rate=.00022, gamma=.99, target_kl=.018,
@@ -317,6 +326,8 @@ def main():
               "recovery_cost": args.recovery_cost, "horizon_ticks": env.horizon,
               "late_offset_cost": args.late_offset_cost,
               "exposure_dropout": args.exposure_dropout, "validation_exposure_dropout": args.validation_exposure_dropout,
+              "exposure_dropout_burst": args.exposure_dropout_burst,
+              "validation_dropout_burst": args.validation_dropout_burst,
               "preserve_departures": args.preserve_departures,
               "independent_start_poses_m_deg": args.independent_start_poses,
               "distance_profiles": args.distance_profiles, "pose_conditioned": args.pose_conditioned}
@@ -332,6 +343,10 @@ def main():
                                                          exposure_dropout=args.validation_exposure_dropout,
                                                          **dynamics_options)
                            for name, test in evaluators.items()})
+            for length in args.validation_dropout_burst:
+                scores.update({f"{name}/missing-burst-{length}": evaluate(
+                    agent.policy, test, 14327, limit, lab["DT"], exposure_dropout=args.validation_exposure_dropout,
+                    exposure_dropout_burst=length, **dynamics_options) for name, test in evaluators.items()})
         score = rank(scores, margin_weight=.25 if args.margin_cost else 0.,
                      continuous_hold=args.horizon_ticks is not None)
         if index == 0:
