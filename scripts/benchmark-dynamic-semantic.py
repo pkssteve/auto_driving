@@ -143,6 +143,8 @@ def load_recorded_pedals(args):
         "approach_prepare_progress_m": args.approach_prepare_progress,
     }
     mismatches = [key for key, value in settings.items() if report.get(key) != value]
+    if report.get("omitted_exposure_ticks", []) != args.omit_exposure:
+        mismatches.append("omitted_exposure_ticks")
     if report.get("fixed_camera_exposure", False) != args.fixed_camera_exposure:
         mismatches.append("fixed_camera_exposure")
     if mismatches or report.get("recorded_pedals"):
@@ -210,7 +212,11 @@ def simulate(args, scenario, seed, name, driver, reference_start=None, recorded_
         stop_ticks = longest_stop = 0
         print(f"{scenario} {name} start {initial}", flush=True)
         for tick in range(args.event_ticks):
-            camera_update = driver is not None and seen_frame != env.camera_frame_id
+            camera_received = driver is not None and seen_frame != env.camera_frame_id
+            if camera_received:
+                assert seen_frame is None or env.camera_frame_id - seen_frame == args.camera_every
+                seen_frame = env.camera_frame_id
+            camera_update = camera_received and tick not in args.omit_exposure
             wheel_angle = (env.front_wheel_angle_deg()
                            if driver is not None and (args.save_cameras or driver.policy.steering_context) else None)
             regen = env.regenerative_decel_mps2
@@ -226,16 +232,11 @@ def simulate(args, scenario, seed, name, driver, reference_start=None, recorded_
                     capture_images.append(observation["camera"].copy())
             history_used = False
             if camera_update:
-                assert seen_frame is None or env.camera_frame_id - seen_frame == args.camera_every
-                seen_frame = env.camera_frame_id
                 geometry, semantic = driver.observe(observation["camera"], speed, time_s=tick * DT)
                 semantic = attenuate_lane_markings(semantic, args.lane_marking_strength)
                 action = driver.control(geometry, semantic, speed, steering_angle_deg=wheel_angle,
                                         regenerative_decel_mps2=regen)
                 history_used = driver.motion_features is not None and bool(driver.motion_features[0, -1])
-                if args.video:
-                    label = f"{name}  {tick * DT:.2f} s  ego {env.state['speed']:.1f} m/s"
-                    frames.append(montage(env, geometry, semantic, label))
                 lane_position = f", lateral {env.state['lateral']:+.3f} m" if scenario == "lane" else ""
                 print(f"{scenario} {name} frame {seen_frame} at {tick * DT:.2f}s{lane_position}", flush=True)
             elif driver is not None:
@@ -247,11 +248,17 @@ def simulate(args, scenario, seed, name, driver, reference_start=None, recorded_
                 action = env.cruising()
             else:
                 action = [route_steering(env.state["angle"]), 0.0, 1.0]
+            if args.video and camera_received:
+                label = f"{name}  {tick * DT:.2f} s  ego {env.state['speed']:.1f} m/s"
+                if not camera_update:
+                    label += "  previous 3D scene"
+                frames.append(montage(env, geometry, semantic, label))
             if driver is not None and args.steering == "route":
                 action[0] = route_steering(env.state["angle"])
             applied = action if recorded_pedals is None else [action[0], *recorded_pedals[tick]]
             observation, _, terminated, truncated, info = env.step(applied)
             trace.append({"time_s": (tick + 1) * DT, "camera_frame": seen_frame, "camera_updated": camera_update,
+                          "camera_received": camera_received,
                           "motion_history_updated": history_used,
                           "observed_front_wheel_angle_deg": wheel_angle,
                           "observed_regenerative_decel_mps2": regen,
@@ -340,6 +347,8 @@ def main():
                         help="Route progress in meters at which camera warm-up starts on a moving pedestrian run.")
     parser.add_argument("--scenario", action="append", choices=("lane", "lead", "pedestrian", "obstacle"))
     parser.add_argument("--camera-every", default=14, type=int)
+    parser.add_argument("--omit-exposure", action="append", default=[], type=int, metavar="TICK",
+                        help="Feed the last reconstructed scene to the policy at this scheduled exposure tick.")
     parser.add_argument("--sun-altitude", type=float,
                         help="Override the CARLA sun altitude in degrees for a lighting trial.")
     parser.add_argument("--steering", choices=("policy", "route"), default="policy",
@@ -362,6 +371,10 @@ def main():
     args = parser.parse_args()
     if min(args.camera_every, args.event_ticks) < 1 or not (args.model or args.references):
         parser.error("Specify model(s) or --references and positive tick settings.")
+    if (args.omit_exposure and not args.model) or any(
+            tick <= 0 or tick >= args.event_ticks or tick % args.camera_every for tick in args.omit_exposure):
+        parser.error("Omit exposures only on scheduled ticks after the first observation in a model trial.")
+    args.omit_exposure = sorted(set(args.omit_exposure))
     if not 0 <= args.lane_marking_strength <= 1:
         parser.error("Lane-marking strength must be between 0 and 1.")
     if args.lane_marking_strength != 1. and (args.scenario != ["lane"] or args.references or args.steering != "policy"):
@@ -414,6 +427,8 @@ def main():
             parser.error("Reference map must match the live report.")
         if previous["event_ticks"] != args.event_ticks or previous["camera_period_s"] != args.camera_every * DT:
             parser.error("Reference tick settings must match the live report.")
+        if previous.get("omitted_exposure_ticks", []) != args.omit_exposure:
+            parser.error("Reference missing exposure ticks must match the live report.")
         if previous.get("lead_release_delay_s") != args.lead_release_delay:
             parser.error("Reference lead release timing must match the live report.")
         if previous.get("pedestrian_conflict", False) != args.pedestrian_conflict:
@@ -454,6 +469,7 @@ def main():
                 print({key: value for key, value in result.items() if key != "trace"}, flush=True)
                 write_json(args.output / "report.json", {
                     "town": args.town, "camera_period_s": args.camera_every * DT, "dt_s": DT,
+                    "omitted_exposure_ticks": args.omit_exposure,
                     "sun_altitude_deg": args.sun_altitude,
                     "lane_start_offset_m": args.lane_start_offset,
                     "lane_start_heading_deg": args.lane_start_heading,

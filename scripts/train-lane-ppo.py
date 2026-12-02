@@ -42,8 +42,11 @@ class LaneDynamics(VecEnv):
     def __init__(self, count, seed, *, period=None, evaluation=False, steer_cost=.26, change_cost=.21,
                  steering_limit=1.0, reference_cost=0.0, horizon=HORIZON, margin_cost=0.0,
                  steering_response_range=(.36, .90), recovery_cost=0.0, independent_start_poses=None,
-                 late_offset_cost=0.0):
+                 late_offset_cost=0.0, exposure_dropout=0.0):
         self.rng = np.random.default_rng(seed)
+        self.exposure_rng = np.random.default_rng(np.random.SeedSequence([seed, 7303]))
+        self.exposure_dropout = exposure_dropout
+        self.missing_exposures = np.zeros((horizon + 1, count), dtype=bool)
         self.period = period
         self.evaluation = evaluation
         self.steer_cost = steer_cost
@@ -96,11 +99,16 @@ class LaneDynamics(VecEnv):
         self.lateral_bias[mask] = self.rng.normal(0, .055, count)
         self.heading_bias[mask] = self.rng.normal(0, .014, count)
         self.exposure_period[mask] = self.period or self.rng.choice([5, 7, 10, 14], count)
+        if self.exposure_dropout:
+            self.missing_exposures[1:, mask] = self.exposure_rng.random((self.horizon, count)) < self.exposure_dropout
         for state in (self.wheel, self.steer, self.regen, self.ticks, self.travelled_m, self.rewards):
             state[mask] = 0
 
+    def _fresh_exposures(self):
+        return (self.ticks % self.exposure_period == 0) & ~self.missing_exposures[self.ticks, np.arange(self.num_envs)]
+
     def _observe(self, geometry_curvature=None):
-        fresh = self.ticks % self.exposure_period == 0
+        fresh = self._fresh_exposures()
         y = -self.lateral[fresh] + self.lateral_bias[fresh]
         theta = -self.heading[fresh] + self.heading_bias[fresh]
         slope = np.tan(theta)

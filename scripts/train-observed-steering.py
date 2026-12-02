@@ -101,7 +101,7 @@ def distance_dynamics(base, profiles, *, pose_conditioned=False):
             self.use_residual[mask] = self.rng.random(count) >= self.clean_probability
 
         def _observe(self):
-            fresh = self.ticks % self.exposure_period == 0
+            fresh = self._fresh_exposures()
             geometry_curvature = np.zeros(self.num_envs)
             for index, group in enumerate(groups):
                 mask = self.recording == index
@@ -140,6 +140,7 @@ def recorded_dynamics(base, errors):
         def __init__(self, count, seed, *, clean_probability=0., **kwargs):
             self.error_recording = np.zeros(count, dtype=int)
             self.error_phase = np.zeros(count, dtype=int)
+            self.error_frame = np.zeros(count, dtype=int)
             self.error_sign = np.zeros(count, dtype=np.float32)
             self.clean_probability = clean_probability
             super().__init__(count, seed, **kwargs)
@@ -155,8 +156,10 @@ def recorded_dynamics(base, errors):
 
         def _observe(self):
             observations = super()._observe()
-            frame = np.minimum(self.error_phase + self.ticks // self.exposure_period, width - 1)
-            observations[:, :3] += padded[self.error_recording, frame] * self.error_sign[:, None]
+            fresh = self._fresh_exposures()
+            self.error_frame[fresh] = np.minimum(self.error_phase[fresh] + self.ticks[fresh] // self.exposure_period[fresh],
+                                                 width - 1)
+            observations[:, :3] += padded[self.error_recording, self.error_frame] * self.error_sign[:, None]
             return observations
 
     return ObservedDynamics
@@ -244,6 +247,10 @@ def main():
                         help="Vary lateral offset and heading independently within symmetric limits.")
     parser.add_argument("--steering-response", type=float, nargs=2, default=(.36, .90), metavar=("MIN", "MAX"),
                         help="Range of the steering command fraction applied per simulator step during training.")
+    parser.add_argument("--exposure-dropout", type=float, default=0.,
+                        help="Probability of keeping the previous reconstructed lane observation at a scheduled exposure.")
+    parser.add_argument("--validation-exposure-dropout", type=float, default=0.,
+                        help="Add validation rollouts with the stated probability of a missed exposure.")
     args = parser.parse_args()
     paths = [path.resolve() for path in (*args.train_drive, *args.validation_drive)]
     if args.rounds < 1 or len(set(paths)) != len(paths):
@@ -252,6 +259,8 @@ def main():
         parser.error("The margin, recovery, and late offset costs must be finite and nonnegative.")
     if not 0 < args.steering_response[0] <= args.steering_response[1] <= 1:
         parser.error("The steering response range must be positive, ordered, and at most one.")
+    if not all(0. <= probability < 1. for probability in (args.exposure_dropout, args.validation_exposure_dropout)):
+        parser.error("Exposure dropout probabilities must be nonnegative and less than one.")
     if args.pose_conditioned and not args.distance_profiles:
         parser.error("--pose-conditioned requires --distance-profiles.")
 
@@ -294,6 +303,7 @@ def main():
     env = recorded(32, 4827, clean_probability=.20, period=7, steering_limit=limit, steer_cost=.50,
                    change_cost=.40, margin_cost=args.margin_cost, recovery_cost=args.recovery_cost,
                    late_offset_cost=args.late_offset_cost,
+                   exposure_dropout=args.exposure_dropout,
                    steering_response_range=args.steering_response, **dynamics_options)
     agent = PPO(lab["BoundedSteering"], env, seed=4827, n_steps=112, batch_size=224, n_epochs=4,
                 learning_rate=.00022, gamma=.99, target_kl=.018,
@@ -306,6 +316,7 @@ def main():
               "margin_cost": args.margin_cost, "steering_response": args.steering_response,
               "recovery_cost": args.recovery_cost, "horizon_ticks": env.horizon,
               "late_offset_cost": args.late_offset_cost,
+              "exposure_dropout": args.exposure_dropout, "validation_exposure_dropout": args.validation_exposure_dropout,
               "preserve_departures": args.preserve_departures,
               "independent_start_poses_m_deg": args.independent_start_poses,
               "distance_profiles": args.distance_profiles, "pose_conditioned": args.pose_conditioned}
@@ -316,6 +327,11 @@ def main():
             agent.learn(35840, reset_num_timesteps=False)
         scores = {name: evaluate(agent.policy, test, 14327, limit, lab["DT"], **dynamics_options)
                   for name, test in evaluators.items()}
+        if args.validation_exposure_dropout:
+            scores.update({f"{name}/missing": evaluate(agent.policy, test, 14327, limit, lab["DT"],
+                                                         exposure_dropout=args.validation_exposure_dropout,
+                                                         **dynamics_options)
+                           for name, test in evaluators.items()})
         score = rank(scores, margin_weight=.25 if args.margin_cost else 0.,
                      continuous_hold=args.horizon_ticks is not None)
         if index == 0:
