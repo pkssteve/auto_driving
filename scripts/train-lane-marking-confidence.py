@@ -68,10 +68,14 @@ def main():
     for name in ("train", "validation", "test"):
         parser.add_argument(f"--{name}-drive", required=True, type=Path, action="append")
     parser.add_argument("--steps", default=280, type=int)
+    parser.add_argument("--reference-weight", type=float, default=0.,
+                        help="Use measured lane-pose errors to supervise the relative view confidence during training.")
     args = parser.parse_args()
     drives = (*args.train_drive, *args.validation_drive, *args.test_drive)
     if args.steps < 60 or len({path.resolve() for path in drives}) != len(drives):
         parser.error("Choose at least 60 steps and distinct recorded drives across splits.")
+    if not np.isfinite(args.reference_weight) or args.reference_weight < 0.:
+        parser.error("Use a finite nonnegative reference weight.")
     torch.set_num_threads(1)
     paths = Path(__file__).parent
     lane = runpy.run_path(str(paths / "adapt-voxel-lane.py"))
@@ -106,7 +110,7 @@ def main():
     args.output.mkdir(parents=True, exist_ok=False)
     report = {"validation_before": original, "test_before": source, "rounds": [],
               "validation_paths": [str(path) for path in args.validation_drive],
-              "train_paths": [str(path) for path in args.train_drive]}
+              "train_paths": [str(path) for path in args.train_drive], "reference_weight": args.reference_weight}
     def baseline_loss(metrics):
         weights = np.asarray([1., 4., 4.])
         return float(np.mean([np.asarray(row["mae"]) @ weights for row in metrics.values()]))
@@ -123,11 +127,18 @@ def main():
             archive_ids = torch.randint(len(cached_archive[0]), (72,), generator=rng)
             local_features, local_poses, local_labels = (item[local_ids] for item in bank)
             archive_features, archive_poses, archive_labels = (item[archive_ids] for item in cached_archive)
-            observed_pose, _ = gate(local_features, local_poses)
-            protected_pose, _ = gate(archive_features, archive_poses)
+            observed_pose, local_confidence = gate(local_features, local_poses)
+            protected_pose, archive_confidence = gate(archive_features, archive_poses)
             objective = F.smooth_l1_loss(observed_pose, local_labels, beta=.15)
             objective += .7 * F.smooth_l1_loss(protected_pose, archive_labels, beta=.15)
             objective += retain * F.smooth_l1_loss(protected_pose, archive_poses[:, 0], beta=.15)
+            if args.reference_weight:
+                views = torch.cat((local_poses, archive_poses))
+                goal = torch.cat((local_labels, archive_labels)).unsqueeze(1)
+                error = (((views - goal) / scale).abs() * views.new_tensor([1., 4., 4.])).sum(2)
+                target = (-error / .14).softmax(dim=1)
+                confidence = torch.cat((local_confidence, archive_confidence))
+                objective += args.reference_weight * -(target * confidence.clamp_min(1e-7).log()).sum(dim=1).mean()
             optimizer.zero_grad(set_to_none=True)
             objective.backward()
             optimizer.step()
