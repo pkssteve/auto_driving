@@ -13,7 +13,7 @@ from avlab.metrics import write_json
 from avlab.semantic_world import CROSSING_LANE_CONTEXT, PEDAL_RECOVERY_PHASE, CrossingLaneResponse, SemanticDriver
 
 
-def braking_targets(sample, actions, *, preserve=False):
+def braking_targets(sample, actions, *, preserve=False, anticipation_s=.40, approach_brake=.23):
     kind, telemetry, _ = sample
     prior = torch.from_numpy(actions[:, 1] - actions[:, 2])
     target = prior.clone()
@@ -21,10 +21,11 @@ def braking_targets(sample, actions, *, preserve=False):
     if kind == "pedestrian" and not preserve:
         occupied = (abs(telemetry["lateral"]) <= 1.5) & (telemetry["gap"] > 0.)
         imminent = occupied.copy()
-        for lead in range(1, min(len(imminent), round(.40 / float(telemetry["dt_s"])) + 1)):
+        for lead in range(1, min(len(imminent), round(anticipation_s / float(telemetry["dt_s"])) + 1)):
             imminent[:-lead] |= occupied[lead:]
         brake = imminent & (telemetry["gap"] > 0.) & (telemetry["gap"] < 19.) & (prior.numpy() > -.12)
-        target[brake] = -.23
+        target[brake & occupied] = -.23
+        target[brake & ~occupied] = -approach_brake
     return target, torch.from_numpy(brake)
 
 
@@ -47,11 +48,19 @@ def main():
     parser.add_argument("--steps", type=int, default=540)
     parser.add_argument("--temporal-weight", type=float, default=0.,
                         help="Penalize abrupt signed-pedal changes between consecutive braking targets.")
+    parser.add_argument("--anticipation-s", type=float, default=.40,
+                        help="Training lookahead for labelling an approaching crossing.")
+    parser.add_argument("--approach-brake", type=float, default=.23,
+                        help="Training brake target before the pedestrian reaches the lane.")
     args = parser.parse_args()
     if args.steps < 60:
         parser.error("Choose at least 60 optimization steps.")
     if not np.isfinite(args.temporal_weight) or args.temporal_weight < 0.:
         parser.error("The temporal weight must be finite and nonnegative.")
+    if not np.isfinite(args.anticipation_s) or args.anticipation_s < 0.:
+        parser.error("The anticipation interval must be finite and nonnegative.")
+    if not 0. < args.approach_brake <= 1.:
+        parser.error("The approach brake target must be positive and at most one.")
     torch.set_num_threads(1)
     torch.manual_seed(41221)
     scripts = Path(__file__).parent
@@ -73,7 +82,8 @@ def main():
         inputs, raw, actions = replay
         inputs = torch.from_numpy(inputs)
         offsets = blend(inputs).detach().flatten()
-        target, brake = braking_targets(scene, actions, preserve=preserve)
+        target, brake = braking_targets(scene, actions, preserve=preserve, anticipation_s=args.anticipation_s,
+                                        approach_brake=args.approach_brake)
         weights = torch.full_like(target, strength)
         rows.append((scene_maps(scene), inputs, torch.from_numpy(raw), offsets, target, brake, weights))
 
@@ -107,7 +117,8 @@ def main():
     module = CrossingLaneResponse(context.shape[1])
     initial = {key: value.clone() for key, value in module.state_dict().items()}
     file_fields = {"braking_ticks": len(brake), "preservation_ticks": len(preserve),
-                   "temporal_weight": args.temporal_weight, "braking_transitions": len(transitions), "variants": []}
+                   "temporal_weight": args.temporal_weight, "braking_transitions": len(transitions),
+                   "anticipation_s": args.anticipation_s, "approach_brake": args.approach_brake, "variants": []}
     args.output.mkdir(parents=True, exist_ok=False)
     payload["crossing_lane_context"] = CROSSING_LANE_CONTEXT
 
@@ -119,6 +130,7 @@ def main():
         module.load_state_dict(initial)
         optimizer = torch.optim.AdamW(module.parameters(), lr=.002, weight_decay=.002)
         rng = torch.Generator().manual_seed(51220)
+        transition_rng = torch.Generator().manual_seed(51221)
         for step in range(1, args.steps + 1):
             positive = brake[torch.randint(len(brake), (24,), generator=rng)]
             negative = preserve[torch.randint(len(preserve), (56,), generator=rng)]
@@ -135,7 +147,7 @@ def main():
             weight = weights[index] * torch.where(marked[index], 2.2, preservation)
             loss = (weight * (.38 * gate_loss + 6. * error)).mean()
             if args.temporal_weight:
-                earlier = transitions[torch.randint(len(transitions), (32,), generator=rng)]
+                earlier = transitions[torch.randint(len(transitions), (32,), generator=transition_rng)]
                 consecutive = torch.cat((earlier, earlier + 1))
                 _, correction = module.estimates(module.encoder(maps[consecutive]), context[consecutive])
                 pedals = decode(raw[consecutive], offsets[consecutive] + correction)
