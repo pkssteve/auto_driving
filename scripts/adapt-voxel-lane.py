@@ -51,13 +51,16 @@ def read_surround(capture, driver, annotations):
             torch.as_tensor(np.asarray(poses, dtype=np.float32)), rows)
 
 
-def without_paint(evidence):
+def without_paint(evidence, *, centerline=False):
     faded = evidence.clone()
     faded[:, 1] = 0
+    if centerline:
+        faded[:, 2] = 0
     return faded
 
 
-def sample_recordings(data, count, rng, perturb, *, mirror, paint_dropout, weights=None):
+def sample_recordings(data, count, rng, perturb, *, mirror, paint_dropout, weights=None,
+                      centerline_dropout=0., centerline_rng=None):
     images, targets = data
     if weights is None:
         indices = torch.randint(len(images), (count,), generator=rng)
@@ -69,6 +72,9 @@ def sample_recordings(data, count, rng, perturb, *, mirror, paint_dropout, weigh
     shifted[original], shifted_labels[original] = source[original], labels[original]
     mask = torch.rand(count, generator=rng) < paint_dropout
     shifted[mask, 1] = 0
+    if centerline_dropout:
+        centerline = torch.rand(count, generator=centerline_rng) < centerline_dropout
+        shifted[centerline, 2] = 0
     return shifted, shifted_labels
 
 
@@ -114,6 +120,12 @@ def main():
     parser.add_argument("--learning-rate", type=float, default=.00035)
     parser.add_argument("--balance-routes", action="store_true",
                         help="Sample recordings equally and include the worst validation group in checkpoint selection.")
+    parser.add_argument("--centerline-dropout", type=float, default=0.,
+                        help="Remove centerline evidence from a fraction of reconstructed training observations.")
+    parser.add_argument("--evaluate-without-markings", action="store_true",
+                        help="Also evaluate the held recorded views with only road surface evidence.")
+    parser.add_argument("--road-surface-selection-weight", type=float, default=0.,
+                        help="Relative weight of validation with both markings removed when selecting a checkpoint.")
     args = parser.parse_args()
     if not args.validation_drive or not (args.train_drive or args.surround_capture) or args.steps < 1:
         parser.error("Provide a recorded validation drive, adaptation data, and positive training steps.")
@@ -121,6 +133,10 @@ def main():
         parser.error("The preservation weight must be finite and nonnegative.")
     if not np.isfinite(args.learning_rate) or args.learning_rate <= 0:
         parser.error("The learning rate must be finite and positive.")
+    if not 0. <= args.centerline_dropout <= 1.:
+        parser.error("Centerline dropout must be between zero and one.")
+    if not np.isfinite(args.road_surface_selection_weight) or args.road_surface_selection_weight < 0.:
+        parser.error("The road-surface selection weight must be finite and nonnegative.")
     split_paths = [path.resolve() for path in
                    (*args.train_drive, *args.preserve_drive, *args.validation_drive, *args.test_drive)]
     if len(split_paths) != len(set(split_paths)):
@@ -128,6 +144,7 @@ def main():
 
     torch.set_num_threads(1)
     rng = torch.Generator().manual_seed(48017)
+    centerline_rng = torch.Generator().manual_seed(48019)
     annotations = runpy.run_path(str(Path(__file__).with_name("collect-voxel-lane-data.py")))
     training = runpy.run_path(str(Path(__file__).with_name("train-voxel-lane.py")))
     scale = training["SCALE"]
@@ -174,9 +191,15 @@ def main():
     output = args.output / "candidate.pt"
     payload = torch.load(args.checkpoint, weights_only=True)
     base = evaluate(source, validation, scale)
+    surface_validation = {}
+    if args.evaluate_without_markings or args.road_surface_selection_weight:
+        surface_validation = {name: (without_paint(evidence, centerline=True), labels)
+                              for name, (evidence, labels) in validation.items()}
     report = {"training_exposures": {"recorded": len(focused[0]), "archive": len(archive_train[0])},
               "holdout_seed": args.holdout_seed, "validation_sites_m": args.validation_site,
               "preserve_weight": args.preserve_weight,
+              "centerline_dropout": args.centerline_dropout,
+              "road_surface_selection_weight": args.road_surface_selection_weight,
               "metric_order": ["lane_center_at_2m_m", "lane_slope_at_5m", "lookahead_angle_at_8m_rad"],
               "baseline": base, "rounds": []}
     if args.balance_routes:
@@ -186,14 +209,23 @@ def main():
             str(path): len(images) for path, images in zip(args.preserve_drive, retained_drives, strict=True)
         }
     report["learning_rate"] = args.learning_rate
-    best = rank_scores(base, balance_routes=args.balance_routes)
+    def objective(model, measurements):
+        ordinary = rank_scores(measurements, balance_routes=args.balance_routes)
+        if not args.road_surface_selection_weight:
+            return ordinary
+        faded = evaluate(model, surface_validation, scale)
+        return ordinary + args.road_surface_selection_weight * rank_scores(faded, balance_routes=args.balance_routes)
+
+    best = objective(source, base)
     report["selected_step"] = 0
     write_checkpoint(payload, source, output)
     perturb = training["perturb"]
     for step in range(1, args.steps + 1):
         local, local_targets = sample_recordings(focused, 48, rng, perturb, mirror=False, paint_dropout=.8,
-                                                  weights=sampling_weights)
-        old, old_targets = sample_recordings(archive_train, 48, rng, perturb, mirror=True, paint_dropout=.55)
+                                                  weights=sampling_weights, centerline_dropout=args.centerline_dropout,
+                                                  centerline_rng=centerline_rng)
+        old, old_targets = sample_recordings(archive_train, 48, rng, perturb, mirror=True, paint_dropout=.55,
+                                             centerline_dropout=args.centerline_dropout, centerline_rng=centerline_rng)
         simulated, simulated_targets = training["synthetic"](rng, 32, road_topologies=True, sparse_centerlines=True)
         images = torch.cat((local, old, simulated))
         labels = torch.cat((local_targets, old_targets, simulated_targets))
@@ -211,7 +243,7 @@ def main():
         optimizer.step()
         if step % 40 == 0 or step == args.steps:
             scores = evaluate(encoder, validation, scale)
-            score = rank_scores(scores, balance_routes=args.balance_routes)
+            score = objective(encoder, scores)
             row = {"step": step, "score": score, "validation": scores}
             report["rounds"].append(row)
             if score < best:
@@ -224,6 +256,10 @@ def main():
     selected = SemanticDriver(output, "cpu", load_perception=False).policy.voxel_lane
     blind = {str(path): recorded_drive(path, annotations) for path in args.test_drive}
     report["test"] = {"before": evaluate(source, blind, scale), "after": evaluate(selected, blind, scale)}
+    if args.evaluate_without_markings:
+        faded = {**surface_validation, **{name: (without_paint(evidence, centerline=True), labels)
+                                          for name, (evidence, labels) in blind.items()}}
+        report["road_surface_only"] = {"before": evaluate(source, faded, scale), "after": evaluate(selected, faded, scale)}
     write_json(args.output / "training.json", report)
 
 
