@@ -90,12 +90,33 @@ def recordings(helper, folders, count):
     return [row for path in folders for row in helper["recorded_samples"](path, count)]
 
 
+def paired_native_samples(helper, labels, report):
+    poses, supervision = helper["native_capture"](labels)
+    metadata = json.loads((labels / "capture.json").read_text())
+    episode, = json.loads(report.read_text())["results"]
+    if metadata["seed"] != episode["seed"] or metadata["capture_mode"] not in ("action_replay", "recorded_transforms"):
+        raise ValueError("Native labels must come from poses of the matching recorded episode.")
+    filename = f"{episode['scenario']}-{episode['controller']}-{episode['seed']}-cameras.npz"
+    with np.load(report.parent / filename, allow_pickle=False) as recorded:
+        cameras = dict(zip(recorded["ticks"], recorded["rgb"], strict=True))
+        if metadata["capture_mode"] == "recorded_transforms":
+            transforms = dict(zip(recorded["ticks"], recorded["ego_transform_xyz_pitch_yaw_roll"], strict=True))
+            for pose in poses:
+                np.testing.assert_array_equal(pose["recorded_transform"], transforms[pose["replay_tick"]])
+    return [(cameras[pose["replay_tick"]], *row[1:]) for pose, row in zip(poses, supervision, strict=True)]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("checkpoint", "output", "screening-native", "screening-report"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     for name in ("train-archive", "validation-archive"):
         parser.add_argument(f"--{name}", type=Path, required=True, action="append")
+    parser.add_argument("--train-native", type=Path, nargs=2, metavar=("LABELS", "REPORT"), action="append", default=[],
+                        help="Train on labels collected at recorded poses using the original camera images.")
+    parser.add_argument("--screening-name", default="road51_screen")
+    parser.add_argument("--require-screening-improvement", action="store_true",
+                        help="Require fewer unsupported vehicles on the independent native recording.")
     parser.add_argument("--validation-scale", type=float, action="append",
                         help="Test this fraction of a learned update against validation archives.")
     parser.add_argument("--vehicle-positive-weight", type=float, default=1.,
@@ -109,6 +130,11 @@ def main():
     chosen = (*args.train_archive, *args.validation_archive)
     if len({path.resolve() for path in chosen}) != len(chosen):
         parser.error("Training and validation archives must be separate.")
+    if args.screening_name in ("normal", "darkened"):
+        parser.error("The screening name must differ from the archive evaluation names.")
+    if any(labels.resolve() == args.screening_native.resolve() or report.resolve() == args.screening_report.resolve()
+           for labels, report in args.train_native):
+        parser.error("Native training and screening must use different recordings.")
     torch.set_num_threads(1)
     torch.manual_seed(93022)
     rng = torch.Generator().manual_seed(93024)
@@ -120,6 +146,8 @@ def main():
     if scene.foreground is None or VEHICLE not in scene.foreground.classes():
         parser.error("Provide an existing foreground vehicle calibration.")
     train = recordings(helper, args.train_archive, 8)
+    for labels, report in args.train_native:
+        train.extend(paired_native_samples(helper, labels, report))
     validation = recordings(helper, args.validation_archive, 8)
     if not train or not validation:
         parser.error("Supply nonempty training and validation archives.")
@@ -132,24 +160,17 @@ def main():
     start = {name: value.detach().clone() for name, value in head.state_dict().items()}
     archive = {"normal": [materialize(scene, *row) for row in validation],
                "darkened": [materialize(scene, tuple(light_variants(row[0]))[-1], *row[1:]) for row in validation]}
-    native, screen = helper["native_capture"](args.screening_native)
-    capture_meta = json.loads((args.screening_native / "capture.json").read_text())
-    recorded_drive, = json.loads(args.screening_report.read_text())["results"]
-    if capture_meta["seed"] != recorded_drive["seed"] or capture_meta["capture_mode"] != "action_replay":
-        parser.error("Screening ground truth must use the same episode and replayed poses.")
-    drive = args.screening_report.parent / (
-        f"{recorded_drive['scenario']}-{recorded_drive['controller']}-{recorded_drive['seed']}-cameras.npz")
-    with np.load(drive, allow_pickle=False) as recorded:
-        cameras = dict(zip(recorded["ticks"], recorded["rgb"], strict=True))
-    matched = [materialize(scene, cameras[pose["replay_tick"]], *row[1:]) for pose, row in zip(native, screen, strict=True)]
-    tests = {**archive, "road51_screen": matched}
+    screen = paired_native_samples(helper, args.screening_native, args.screening_report)
+    matched = [materialize(scene, *row) for row in screen]
+    tests = {**archive, args.screening_name: matched}
     args.output.mkdir(parents=True, exist_ok=False)
     reference = {name: evaluate(scene, head, samples, corridor) for name, samples in tests.items()}
     result = {"baseline": reference, "rounds": [], "selected": None, "training_exposures": len(train),
               "validation_exposures": len(validation), "screening_exposures": len(matched),
               "validation_scales": scales, "vehicle_positive_weight": args.vehicle_positive_weight,
               "train_archives": [str(p) for p in args.train_archive],
-              "validation_archives": [str(p) for p in args.validation_archive]}
+              "validation_archives": [str(p) for p in args.validation_archive],
+              "native_training_pairs": [[str(path) for path in pair] for pair in args.train_native]}
     choice, score = None, -float("inf")
     for label, use_dim in (("original_light", False), ("varied_exposure", True)):
         head.load_state_dict(start)
@@ -187,9 +208,14 @@ def main():
                              and ordinary["unsupported"] <= original_normal["unsupported"] + 1
                              and proposed["near_matches"] >= original_values["near_matches"]
                              and proposed["unsupported"] < original_values["unsupported"])
+                screen_gain = reference[args.screening_name]["unsupported"] - values[args.screening_name]["unsupported"]
+                if args.require_screening_improvement:
+                    qualifies &= screen_gain > 0 and values[args.screening_name]["near_matches"] >= reference[args.screening_name]["near_matches"]
                 row = {"variant": label, "step": step, "scale": scale, "scores": values, "qualified": qualifies}
                 result["rounds"].append(row)
                 quality = original_values["unsupported"] - proposed["unsupported"]
+                if args.require_screening_improvement:
+                    quality += screen_gain
                 if qualifies and quality > score:
                     choice, score = blended, quality
                     result["selected"] = {"variant": label, "step": step, "scale": scale}
