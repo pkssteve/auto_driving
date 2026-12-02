@@ -100,6 +100,8 @@ def main():
                         help="Include imminent crossing ticks in the training-only brake objective.")
     parser.add_argument("--release-target", type=float, default=0.,
                         help="Training-only accelerator target after the pedestrian is clear.")
+    parser.add_argument("--readouts-only", action="store_true",
+                        help="Record the fitted tensors and metrics without writing full checkpoints.")
     args = parser.parse_args()
     if args.steps < 60:
         parser.error("Choose at least 60 refinement steps.")
@@ -196,11 +198,17 @@ def main():
             optimizer.step()
             if step not in (args.steps // 2, args.steps):
                 continue
-            name = f"{label}-{step}.pt"
-            payload["policy"] = driver.policy.state_dict()
-            torch.save(payload, args.output / name)
+            name = f"{label}-{step}"
+            row = {}
+            if args.readouts_only:
+                row["name"] = name
+                row["readout"] = {key: value.tolist() for key, value in readout.state_dict().items()}
+            else:
+                row["file"] = f"{name}.pt"
+                payload["policy"] = driver.policy.state_dict()
+                torch.save(payload, args.output / row["file"])
             metrics = evaluate()
-            report["rounds"].append({"file": name, "metrics": metrics})
+            report["rounds"].append({**row, "metrics": metrics})
             write_json(args.output / "training.json", report)
             print(name, {key: {mode: measure["occupied_accelerator_ticks"] for mode, measure in rows.items()}
                          for key, rows in metrics.items() if specs[key]["kind"] == "pedestrian"}, flush=True)
