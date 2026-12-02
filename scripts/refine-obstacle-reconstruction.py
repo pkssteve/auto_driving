@@ -60,6 +60,8 @@ def main():
     for name in ("training-native", "validation-native"):
         parser.add_argument(f"--{name}", type=Path, action="append", default=[])
     parser.add_argument("--steps", type=int, default=180)
+    parser.add_argument("--training-gamma", type=float, action="append", default=[],
+                        help="Add a copy of the training cameras with this gamma transform.")
     components = parser.add_mutually_exclusive_group()
     components.add_argument("--depth-row-only", action="store_true",
                             help="Freeze the obstacle classifier and recalibrate only its projected distance.")
@@ -68,6 +70,8 @@ def main():
     args = parser.parse_args()
     if args.steps < 40:
         parser.error("Choose at least 40 refinement steps.")
+    if any(not np.isfinite(gamma) or gamma <= 0. or gamma == 1. for gamma in args.training_gamma):
+        parser.error("Choose finite positive gamma values different from one.")
     if {p.resolve() for p in args.training_recordings} & {p.resolve() for p in args.validation_recordings}:
         parser.error("Training and validation recordings must be distinct.")
     native_paths = (*args.training_native, *args.validation_native, args.held_native)
@@ -89,6 +93,10 @@ def main():
     validation.extend(sample for path in args.validation_native for sample in helper["native_capture"](path)[1])
     if not train or not validation:
         parser.error("Provide nonempty training and validation recording directories.")
+    nominal_train = tuple(train)
+    for gamma in args.training_gamma:
+        tone = np.rint(255. * np.linspace(0., 1., 256) ** gamma).astype(np.uint8)
+        train.extend((tone[rgb], depth, tags) for rgb, depth, tags in nominal_train)
     bank = helper["training_data"](driver.scene, train, rng, (OBSTACLE,), prioritize_obstacles=True)
     features, scores, depth, measured, labels, _, road_obstacle = bank
     obstacle = labels == OBSTACLE
@@ -107,6 +115,7 @@ def main():
     args.output.mkdir(parents=True, exist_ok=False)
     validation_before = evaluate(driver, validation, corridor)
     results = {"validation_before": validation_before, "rounds": [], "train_samples": len(train),
+               "nominal_train_samples": len(nominal_train), "training_gamma": args.training_gamma,
                "validation_samples": len(validation), "corridor_training_pixels": len(known),
                "training_recordings": [str(path) for path in args.training_recordings],
                "validation_recordings": [str(path) for path in args.validation_recordings],
