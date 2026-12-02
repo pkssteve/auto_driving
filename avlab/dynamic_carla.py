@@ -37,6 +37,10 @@ class MovingHazardEnv(CarlaEnv):
         self.pedestrian_pause_tick = None
         self.pedestrian_release_ticks = (None if args.pedestrian_release_delay is None
                                          else round(args.pedestrian_release_delay / DT))
+        lead_release_delay = getattr(args, "lead_release_delay", None)
+        self.lead_release_ticks = None if lead_release_delay is None else round(lead_release_delay / DT)
+        self.lead_stop_tick = None
+        self.lead_released = False
         self.capture_only_rendering = args.capture_only_rendering
         self.fixed_camera_exposure = getattr(args, "fixed_camera_exposure", False)
         self.setting_ticks = 0
@@ -98,11 +102,18 @@ class MovingHazardEnv(CarlaEnv):
         yaw = radians(transform.rotation.yaw)
         steer = atan2(cos(yaw) * offset[1] - sin(yaw) * offset[0], cos(yaw) * offset[0] + sin(yaw) * offset[1])
         velocity = self.hazard.get_velocity()
-        error = 4.0 - hypot(velocity.x, velocity.y)
+        speed = hypot(velocity.x, velocity.y)
+        if self.event_active and self.lead_release_ticks is not None:
+            if self.lead_stop_tick is None and speed < .25:
+                self.lead_stop_tick = self.steps
+            if self.lead_stop_tick is not None:
+                self.lead_released = self.steps - self.lead_stop_tick >= self.lead_release_ticks
+        braking = self.event_active and not self.lead_released
+        error = 4.0 - speed
         control = carla.VehicleControl(
             steer=float(np.clip(steer, -0.7, 0.7)),
-            throttle=0.0 if self.event_active else float(np.clip(error * 0.35, 0, 0.7)),
-            brake=1.0 if self.event_active else float(np.clip(-error, 0, 1)),
+            throttle=0.0 if braking else float(np.clip(error * 0.35, 0, 0.7)),
+            brake=1.0 if braking else float(np.clip(-error, 0, 1)),
         )
         self.hazard.apply_control(control)
 
@@ -126,6 +137,8 @@ class MovingHazardEnv(CarlaEnv):
         self.event_active = False
         self.preparation_brake = False
         self.pedestrian_pause_tick = None
+        self.lead_stop_tick = None
+        self.lead_released = False
         self.setting_ticks = 0
         self.reset(seed=seed)
         threshold = (13.8 if self.current_scenario == "lead" else 40.0 if self.stopped_start
@@ -261,9 +274,15 @@ class MovingHazardEnv(CarlaEnv):
         separation = transform.location - ego_transform.location
         position, lateral, _ = self.route.project(transform.location)
         velocity = self.hazard.get_velocity()
-        return {**ego,
-                "actor_route_gap_m": position - self.state["progress"],
-                "actor_lateral_m": lateral, "actor_speed_mps": hypot(velocity.x, velocity.y),
-                "center_distance_m": separation.length(),
-                "actor_ego_forward_m": separation.dot(ego_transform.get_forward_vector()),
-                "actor_ego_lateral_m": separation.dot(ego_transform.get_right_vector())}
+        forward = ego_transform.get_forward_vector()
+        measurements = {**ego,
+                        "actor_route_gap_m": position - self.state["progress"],
+                        "actor_lateral_m": lateral, "actor_speed_mps": hypot(velocity.x, velocity.y),
+                        "center_distance_m": separation.length(),
+                        "actor_ego_forward_m": separation.dot(forward),
+                        "actor_ego_lateral_m": separation.dot(ego_transform.get_right_vector())}
+        if self.current_scenario == "lead":
+            ego_front = max(point.dot(forward) for point in self.ego.bounding_box.get_world_vertices(ego_transform))
+            lead_rear = min(point.dot(forward) for point in self.hazard.bounding_box.get_world_vertices(transform))
+            measurements["bumper_gap_m"] = lead_rear - ego_front
+        return measurements

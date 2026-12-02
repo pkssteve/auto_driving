@@ -56,6 +56,32 @@ def pedestrian_clearance_metrics(initial, trace):
     }
 
 
+def lead_following_metrics(initial, trace):
+    """Measure front-to-rear clearance, closing time, and response to a moving lead."""
+    states = [initial, *trace]
+    comparable = [abs(state["actor_lateral_m"] - state["ego_lateral_m"]) <= 1.5 for state in states]
+    gaps = [state["bumper_gap_m"] for state, near in zip(states, comparable, strict=True) if near]
+    time_to_contact = [max(0., state["bumper_gap_m"]) / (state["ego_speed_mps"] - state["actor_speed_mps"])
+                       for state, near in zip(states, comparable, strict=True)
+                       if near and state["ego_speed_mps"] - state["actor_speed_mps"] > .1]
+    stopped = next((i for i, state in enumerate(states) if state["actor_speed_mps"] < .25), None)
+    restarted = next((i for i, state in enumerate(states) if stopped is not None and i > stopped
+                      and state["actor_speed_mps"] >= .5), None)
+    response = (next((i for i in range(restarted, len(states)) if states[i]["ego_speed_mps"] >= .5), None)
+                if restarted is not None else None)
+    accelerator = sum(near and row["requested"][1] > .05 and state["ego_speed_mps"] > state["actor_speed_mps"] + .1
+                      and state["bumper_gap_m"] < 5.
+                      for state, row, near in zip(states[:-1], trace, comparable[:-1], strict=True))
+    return {
+        "minimum_bumper_gap_m": min(gaps, default=None),
+        "minimum_time_to_contact_s": min(time_to_contact, default=None),
+        "accelerator_while_closing_at_short_gap_ticks": accelerator,
+        "lead_stopped_s": None if stopped is None else stopped * DT,
+        "lead_restarted_s": None if restarted is None else restarted * DT,
+        "ego_motion_after_lead_restart_s": None if response is None else (response - restarted) * DT,
+    }
+
+
 def lane_recovery_metrics(initial, trace, *, include_hold=False):
     """Measure the first and longest periods of moving within 0.30 m of lane center."""
     start = recovered = None
@@ -240,7 +266,7 @@ def simulate(args, scenario, seed, name, driver, reference_start=None, recorded_
                 break
             stop_ticks = stop_ticks + 1 if info["speed_mps"] < 0.25 else 0
             longest_stop = max(longest_stop, stop_ticks)
-            if scenario == "lead" and stop_ticks >= 10 and tick >= args.camera_every * 2:
+            if scenario == "lead" and args.lead_release_delay is None and stop_ticks >= 10 and tick >= args.camera_every * 2:
                 outcome = "held_stop"
                 break
             if scenario == "obstacle" and info["outcome"] == "safe_stop" and stop_ticks >= 10:
@@ -271,6 +297,8 @@ def simulate(args, scenario, seed, name, driver, reference_start=None, recorded_
         }
         if scenario == "pedestrian":
             hazard.update(pedestrian_clearance_metrics(initial, trace))
+        if scenario == "lead":
+            hazard.update(lead_following_metrics(initial, trace))
     return {
         "controller": name, "scenario": scenario, "seed": seed, "initial": initial, "outcome": outcome,
         "event_steps": len(trace), "final": trace[-1], **hazard,
@@ -289,6 +317,8 @@ def main():
     parser.add_argument("--port", default=2465, type=int)
     parser.add_argument("--town", default="Town04", help="Short name of the installed CARLA map.")
     parser.add_argument("--lead-seed", default=37210, type=int)
+    parser.add_argument("--lead-release-delay", type=float,
+                        help="Resume driving this many simulated seconds after the lead vehicle stops.")
     parser.add_argument("--obstacle-seed", default=4400, type=int)
     parser.add_argument("--lane-seed", type=int, action="append")
     parser.add_argument("--lane-road", type=int, nargs=2, metavar=("ROAD", "LANE"),
@@ -338,6 +368,9 @@ def main():
         parser.error("Reduced lane paint requires a policy-controlled lane-only trial.")
     if args.lane_road and args.scenario != ["lane"]:
         parser.error("A specified lane is only supported in lane-only trials.")
+    if args.lead_release_delay is not None and ((args.scenario is not None and "lead" not in args.scenario)
+            or not np.isfinite(args.lead_release_delay) or args.lead_release_delay < DT):
+        parser.error("--lead-release-delay requires a lead trial and a positive duration.")
     if args.lane_runway_m is not None and (not args.lane_road or not np.isfinite(args.lane_runway_m)
                                           or args.lane_runway_m <= 0):
         parser.error("--lane-runway-m requires a specified lane and a positive distance.")
@@ -381,6 +414,8 @@ def main():
             parser.error("Reference map must match the live report.")
         if previous["event_ticks"] != args.event_ticks or previous["camera_period_s"] != args.camera_every * DT:
             parser.error("Reference tick settings must match the live report.")
+        if previous.get("lead_release_delay_s") != args.lead_release_delay:
+            parser.error("Reference lead release timing must match the live report.")
         if previous.get("pedestrian_conflict", False) != args.pedestrian_conflict:
             parser.error("Reference pedestrian staging must match the live report.")
         if previous.get("pedestrian_release_delay_s") != args.pedestrian_release_delay:
@@ -425,6 +460,7 @@ def main():
                     "lane_road": args.lane_road,
                     "lane_runway_m": args.lane_runway_m,
                     "steering": args.steering,
+                    "lead_release_delay_s": args.lead_release_delay,
                     "lane_marking_strength": args.lane_marking_strength,
                     "event_ticks": args.event_ticks, "models": dict(args.model or []), "results": results,
                     "pedestrian_conflict": args.pedestrian_conflict,
