@@ -13,12 +13,12 @@ from avlab.metrics import write_json
 from avlab.semantic_world import CROSSING_LANE_CONTEXT, PEDAL_RECOVERY_PHASE, CrossingLaneResponse, SemanticDriver
 
 
-def braking_targets(sample, actions):
+def braking_targets(sample, actions, *, preserve=False):
     kind, telemetry, _ = sample
     prior = torch.from_numpy(actions[:, 1] - actions[:, 2])
     target = prior.clone()
     brake = np.zeros(len(prior), dtype=bool)
-    if kind == "pedestrian":
+    if kind == "pedestrian" and not preserve:
         occupied = (abs(telemetry["lateral"]) <= 1.5) & (telemetry["gap"] > 0.)
         imminent = occupied.copy()
         for lead in range(1, min(len(imminent), round(.40 / float(telemetry["dt_s"])) + 1)):
@@ -65,11 +65,11 @@ def main():
     cases = json.loads(args.dataset.read_text())
     scenes, reference, rows = {}, {}, []
 
-    def add_sample(scene, replay, strength):
+    def add_sample(scene, replay, strength, preserve):
         inputs, raw, actions = replay
         inputs = torch.from_numpy(inputs)
         offsets = blend(inputs).detach().flatten()
-        target, brake = braking_targets(scene, actions)
+        target, brake = braking_targets(scene, actions, preserve=preserve)
         weights = torch.full_like(target, strength)
         rows.append((scene_maps(scene), inputs, torch.from_numpy(raw), offsets, target, brake, weights))
 
@@ -79,10 +79,11 @@ def main():
         scenes[name], reference[name] = scene, replay[-1]
         if spec["split"] == "train":
             weight = float(spec.get("weight", 1.))
-            add_sample(scene, replay, weight)
+            preserve = spec.get("preserve", False)
+            add_sample(scene, replay, weight, preserve)
             if scene[0] == "pedestrian":
                 reflected = mirror(scene)
-                add_sample(reflected, tape["replay"](driver, reflected), .65 * weight)
+                add_sample(reflected, tape["replay"](driver, reflected), .65 * weight, preserve)
 
     if not rows:
         parser.error("Provide training recordings for crossing and preservation.")
