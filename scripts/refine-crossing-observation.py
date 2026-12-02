@@ -1,0 +1,165 @@
+"""Fine-tune a trained crossing response for gaps in reconstructed scene observations."""
+
+import argparse
+import json
+from pathlib import Path
+import runpy
+
+import numpy as np
+import torch
+from torch.nn import functional as F
+
+from avlab.metrics import write_json
+from avlab.semantic_world import SemanticDriver
+
+
+def drop_crossing_exposures(sample, count):
+    kind, telemetry, frames = sample
+    if kind != "pedestrian":
+        return None
+    occupied = (abs(telemetry["lateral"]) <= 1.5) & (telemetry["gap"] > 0.)
+    available = [tick for tick in frames if tick and occupied[tick]]
+    if len(available) < count:
+        return None
+    missing = set(available[:count])
+    return kind, telemetry, {tick: frame for tick, frame in frames.items() if tick not in missing}
+
+
+def straight_through(value, limit):
+    return value + (limit - value).detach()
+
+
+def physical_pedal(readout, hidden, raw, offsets):
+    gate, magnitude = readout(hidden).unbind(dim=1)
+    scaled = (gate + 3.) / 6.
+    confidence = straight_through(scaled, scaled.clamp(0., 1.))
+    correction = offsets - 1.8 * confidence * magnitude.sigmoid()
+    signed = (raw[:, 0] + correction).tanh() - (raw[:, 1] - correction).tanh()
+    exact = signed.sign() * (signed.abs() - .05).clamp(0., 1.)
+    return straight_through(signed, exact)
+
+
+@torch.no_grad()
+def features(driver, sample, replay, maps):
+    recovery, raw, _ = (torch.from_numpy(array) for array in replay)
+    policy = driver.policy
+    crossing = policy.crossing_lane
+    encoded = crossing.encoder(maps(sample))
+    hidden = crossing.response[:-1](torch.cat((encoded, recovery), dim=1))
+    return hidden, raw, policy.pedal_recovery(recovery).flatten()
+
+
+def metric(sample, actions):
+    kind, data, _ = sample
+    inside = (abs(data["lateral"]) <= 1.5) & (data["gap"] > 0.)
+    occupied = inside if kind == "pedestrian" else np.zeros(len(actions), dtype=bool)
+    stop_window = ((data["measured_speed_mps"] <= 1.) & inside & (data["gap"] <= 13.3)
+                   if kind == "obstacle" else np.zeros(len(actions), dtype=bool))
+    exits = np.flatnonzero(occupied)
+    release = None
+    if len(exits):
+        after = np.flatnonzero(actions[exits[-1] + 1:, 1] > .05)
+        release = float(after[0] * data["dt_s"]) if len(after) else None
+    return {"occupied_accelerator_ticks": int((occupied & (actions[:, 1] > .05)).sum()),
+            "occupied_ticks": int(occupied.sum()),
+            "hold_brake_ticks": int((stop_window & (actions[:, 2] >= .1)).sum()),
+            "hold_accelerator_ticks": int((stop_window & (actions[:, 1] > .05)).sum()),
+            "release_delay_s": release, "mean_brake": float(actions[:, 2].mean()),
+            "mean_accelerator": float(actions[:, 1].mean())}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("checkpoint", "dataset", "output"):
+        parser.add_argument(f"--{name}", required=True, type=Path)
+    parser.add_argument("--steps", type=int, default=180)
+    args = parser.parse_args()
+    if args.steps < 60:
+        parser.error("Choose at least 60 refinement steps.")
+    torch.set_num_threads(1)
+    helper = Path(__file__).parent
+    tape = runpy.run_path(str(helper / "train-pedal-recovery.py"))
+    maps = runpy.run_path(str(helper / "train-crossing-lane.py"))["scene_maps"]
+    driver = SemanticDriver(args.checkpoint, "cpu")
+    if driver.policy.crossing_lane is None:
+        parser.error("Use a trained lane-aware crossing checkpoint.")
+    readout = driver.policy.crossing_lane.response[-1]
+    initial = {name: value.detach().clone() for name, value in readout.state_dict().items()}
+    payload = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+    specs = json.loads(args.dataset.read_text())
+    traces, anchors, training = {}, {}, []
+    for label, row in specs.items():
+        original = tape["prepare"](row, driver)
+        nominal = tape["replay"](driver, original)
+        reference = torch.from_numpy(nominal[-1][:, 1] - nominal[-1][:, 2])
+        traces[label] = {"ordinary": original}
+        for count in (1, 2):
+            if (missing := drop_crossing_exposures(original, count)) is not None:
+                traces[label][str(count)] = missing
+        if row["split"] != "train":
+            continue
+        nominal_features = features(driver, original, nominal, maps)
+        with torch.no_grad():
+            torch.testing.assert_close(physical_pedal(readout, *nominal_features), reference, atol=2e-6, rtol=0.)
+        weight = torch.full_like(reference, float(row.get("weight", 1.)))
+        data = original[1]
+        marked = np.asarray(original[0] == "pedestrian") & (abs(data["lateral"]) <= 1.5) & (data["gap"] > 0.) & (data["gap"] < 19.)
+        marked = torch.from_numpy(marked)
+        if row.get("preserve"):
+            marked.zero_()
+        anchors[label] = int(marked.sum())
+        training.append((*nominal_features, reference, weight, marked, torch.zeros_like(marked)))
+        for mode, variant in traces[label].items():
+            if mode == "ordinary" or row.get("preserve"):
+                continue
+            replay = tape["replay"](driver, variant)
+            otherwise = torch.from_numpy(replay[-1][:, 1] - replay[-1][:, 2])
+            imitate = torch.where(marked, torch.minimum(reference, otherwise), otherwise)
+            training.append((*features(driver, variant, replay, maps), imitate, weight, marked, marked))
+    if not training or not any(anchors.values()):
+        parser.error("Provide training recordings with at least one observed crossing.")
+
+    hidden, raw, offsets, target, weights, occupied, missed = (torch.cat(column) for column in zip(*training, strict=True))
+    guide = missed.nonzero().flatten()
+    if not len(guide):
+        parser.error("No eligible missing-exposure training ticks were found.")
+    args.output.mkdir(parents=True, exist_ok=False)
+
+    def evaluate():
+        return {label: {mode: metric(sample, tape["replay"](driver, sample)[-1])
+                        for mode, sample in variants.items()} for label, variants in traces.items()}
+
+    before = evaluate()
+    report = {"before": before, "rounds": [], "anchors": anchors, "missing_training_ticks": len(guide),
+              "dataset": str(args.dataset)}
+    for label, pressure in (("consistency", False), ("yield", True)):
+        readout.load_state_dict(initial)
+        optimizer = torch.optim.AdamW(readout.parameters(), lr=.00025, weight_decay=.001)
+        rng = torch.Generator().manual_seed(77102)
+        for step in range(1, args.steps + 1):
+            ordinary = torch.randint(len(target), (192,), generator=rng)
+            selected = torch.cat((ordinary, guide[torch.randint(len(guide), (128,), generator=rng)]))
+            actions = physical_pedal(readout, hidden[selected], raw[selected], offsets[selected])
+            goal = target[selected]
+            if pressure:
+                goal = torch.where(occupied[selected], goal.clamp(max=-.06), goal)
+            weight = weights[selected] * torch.where(missed[selected], 1.8, 1.)
+            loss = (F.smooth_l1_loss(actions, goal, beta=.10, reduction="none") * weight).sum() / weight.sum()
+            loss += .012 * (readout.weight - initial["weight"]).square().mean()
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            optimizer.step()
+            if step not in (args.steps // 2, args.steps):
+                continue
+            name = f"{label}-{step}.pt"
+            payload["policy"] = driver.policy.state_dict()
+            torch.save(payload, args.output / name)
+            metrics = evaluate()
+            report["rounds"].append({"file": name, "metrics": metrics})
+            write_json(args.output / "training.json", report)
+            print(name, {key: {mode: measure["occupied_accelerator_ticks"] for mode, measure in rows.items()}
+                         for key, rows in metrics.items() if specs[key]["kind"] == "pedestrian"}, flush=True)
+
+
+if __name__ == "__main__":
+    main()
