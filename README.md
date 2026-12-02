@@ -21,6 +21,10 @@
 | `scripts/camera-world-experiment.sh` | RGB에서 3D 점유 격자를 재구성하는 정책 학습 및 평가 |
 | `runs/` | 모델, 실행 로그, 에피소드별 JSON 및 영상 |
 
+## 최근 실험
+
+[12° 저태양 횡단과 차선 인코더 검증 결과](docs/experiments/2026-12-03-crossing-and-lane.md)
+
 ## CPU에서 반복 실행
 
 Python 3.11과 uv를 사용합니다. 다음 설치는 Linux CPU 환경을 기준으로 합니다.
