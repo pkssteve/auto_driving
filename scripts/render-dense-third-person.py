@@ -190,13 +190,17 @@ def write_ply(path, cloud):
         vertices.tofile(stream)
 
 
-def render(cloud, width=620, height=410):
+def render(cloud, width=620, height=410, *, view=VIEW):
     points, color = cloud
-    eye, target = map(np.asarray, VIEW)
+    eye, target = np.asarray(view, dtype=np.float64)
     forward = target - eye
-    forward /= np.linalg.norm(forward)
+    distance = np.linalg.norm(forward)
+    if not np.isfinite(distance) or distance == 0.:
+        raise ValueError("The view needs two distinct, finite camera points.")
+    forward /= distance
     right = np.cross((0, 0, 1), forward)
-    right /= np.linalg.norm(right)
+    right_length = np.linalg.norm(right)
+    right = right / right_length if right_length > 1e-8 else np.array([0., 1., 0.])
     up = np.cross(forward, right)
     focal = width / (2 * np.tan(np.deg2rad(65 / 2)))
     relative = points - eye
