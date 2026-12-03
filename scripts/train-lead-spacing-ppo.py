@@ -1,6 +1,7 @@
 """Train the learned hazard readout on 3D replays of a braking and restarting lead."""
 
 import argparse
+from collections import deque
 import json
 from pathlib import Path
 import runpy
@@ -58,11 +59,34 @@ def measured_acceleration(coefficients, command, previous, speed, wheel_angle, p
     return float(coefficients @ response)
 
 
+def continuous_force_acceleration(coefficients, commands, speed, prior_acceleration, dt):
+    """Predict the optional CARLA body-force brake with recent pedal and motion samples."""
+    command = commands[-1]
+    pedals = blend_pedals(max(0., command), max(0., -command), speed, regenerative=True)
+    throttle, brake, regen = pedals.accelerator, pedals.friction_brake, pedals.regenerative_decel_mps2
+    friction = min(9. * brake, max(0., speed / dt - regen))
+    rolling = float(speed > .005)
+    low_speed = max(0., 1. - speed / 1.5)
+    average_throttle = sum(max(0., x) for x in commands) / len(commands)
+    average_brake = sum(max(0., -x) for x in commands) / len(commands)
+    lag = float(np.clip(prior_acceleration, -12., 8.)) / 6.
+    features = (
+        rolling, throttle, speed / 3., speed**2 / 9., regen,
+        throttle * speed / 2., brake * speed / 2., float(throttle == 0) * speed / 3.,
+        throttle * low_speed, brake * low_speed, low_speed * rolling,
+        average_throttle, average_brake, throttle - average_throttle, brake - average_brake,
+        lag, throttle * lag, brake * lag,
+    )
+    acceleration_mps2 = 5.75 * throttle - friction - regen + coefficients @ features
+    return float(np.clip(acceleration_mps2, -12., 8.))
+
+
 class SpacingReplay(gym.Env):
     """Replay scene observations with speed and gap changes from the sampled action."""
 
     def __init__(self, tracks, *, readout_scale=1., crossing_penalty=0., restart_weight=0., clearance_weight=0.,
-                 measured_response=None, fixed_gain_fraction=0., train_hazard=False, short_gap_cost=0.):
+                 measured_response=None, continuous_response=None, fixed_gain_fraction=0., train_hazard=False,
+                 short_gap_cost=0.):
         self.tracks = tracks
         self.readout_scale = readout_scale
         self.crossing_penalty = crossing_penalty
@@ -70,6 +94,7 @@ class SpacingReplay(gym.Env):
         self.clearance_weight = clearance_weight
         self.short_gap_cost = short_gap_cost
         self.measured_response = measured_response
+        self.continuous_response = continuous_response
         self.fixed_gain_fraction = fixed_gain_fraction
         self.train_hazard = train_hazard
         self.sampling = np.asarray([track.sampling_weight for track in tracks], dtype=np.float64)
@@ -94,8 +119,12 @@ class SpacingReplay(gym.Env):
         self.propulsion_gain = self.np_random.uniform(4.7, 6.8)
         self.brake_gain = self.np_random.uniform(11., 15.)
         self.episode_response = self.measured_response
+        self.episode_continuous_response = self.continuous_response
+        self.recent_commands = deque(maxlen=6)
+        self.reference_commands = deque(maxlen=6)
         if self.fixed_gain_fraction and self.np_random.random() < self.fixed_gain_fraction:
             self.episode_response = None
+            self.episode_continuous_response = None
         return self.track.features[0].copy(), {}
 
     def step(self, action):
@@ -109,7 +138,17 @@ class SpacingReplay(gym.Env):
         reference = track.reference[i]
         command_change = command - reference
         speed = max(0., track.speed[i] + self.speed_error)
-        if self.episode_response is None:
+        if self.episode_continuous_response is not None:
+            previous_tick = max(0, i - 1)
+            recorded_acceleration = (track.speed[i] - track.speed[previous_tick]) / track.dt
+            self.recent_commands.append(command)
+            self.reference_commands.append(reference)
+            applied = continuous_force_acceleration(self.episode_continuous_response, self.recent_commands,
+                                                    speed, recorded_acceleration + self.last_acceleration_change,
+                                                    track.dt)
+            baseline = continuous_force_acceleration(self.episode_continuous_response, self.reference_commands,
+                                                     track.speed[i], recorded_acceleration, track.dt)
+        elif self.episode_response is None:
             applied = acceleration(command, speed, self.propulsion_gain, self.brake_gain)
             baseline = acceleration(reference, track.speed[i], self.propulsion_gain, self.brake_gain)
         else:
@@ -228,11 +267,11 @@ def replay_score(scene, track, baseline, actions):
 
 
 def simulate_offsets(track, offsets, *, crossing_penalty=0., restart_weight=0., clearance_weight=0.,
-                     measured_response=None, short_gap_cost=0.):
+                     measured_response=None, continuous_response=None, short_gap_cost=0.):
     """Evaluate fixed 3D replays using common sampled pedal gains."""
     env = SpacingReplay([track], crossing_penalty=crossing_penalty, restart_weight=restart_weight,
                         clearance_weight=clearance_weight, measured_response=measured_response,
-                        short_gap_cost=short_gap_cost)
+                        continuous_response=continuous_response, short_gap_cost=short_gap_cost)
     rewards, gaps, close_ticks, restart_distances = [], [], [], []
     for seed in (113, 347, 809):
         env.reset(seed=seed)
@@ -274,8 +313,11 @@ def main():
                         help="Add speed recovery weight after a stopped lead resumes moving at a safe gap.")
     parser.add_argument("--clearance-weight", default=0., type=float,
                         help="Penalize losing useful clearance and adding acceleration at short closing gaps.")
-    parser.add_argument("--measured-response", type=Path,
-                        help="Experimental simulator coefficients fitted to measured CARLA pedal and speed traces.")
+    response_options = parser.add_mutually_exclusive_group()
+    response_options.add_argument("--measured-response", type=Path,
+                                  help="Coefficients fitted to measured CARLA pedal and speed traces.")
+    response_options.add_argument("--continuous-response", type=Path,
+                                  help="Coefficients fitted to CARLA's experimental continuous brake force.")
     parser.add_argument("--fixed-gain-training-fraction", type=float, default=0.,
                         help="Fraction of training episodes that use fixed gains instead of the measured response.")
     parser.add_argument("--train-hazard", action="store_true",
@@ -297,7 +339,7 @@ def main():
         parser.error("The short-gap cost must be finite and non-negative.")
     if not 0. <= args.fixed_gain_training_fraction <= 1.:
         parser.error("The fixed-gain training fraction must be in [0, 1].")
-    if args.fixed_gain_training_fraction and not args.measured_response:
+    if args.fixed_gain_training_fraction and not (args.measured_response or args.continuous_response):
         parser.error("Mixed simulator training requires a measured response.")
     measured_response = None
     if args.measured_response:
@@ -306,6 +348,13 @@ def main():
         if (response.get("method") != "pedal-and-acceleration-history"
                 or measured_response.shape != (15,) or not np.isfinite(measured_response).all()):
             parser.error("Provide 15 finite coefficients for the pedal-and-acceleration-history simulator.")
+    continuous_response = None
+    if args.continuous_response:
+        response = json.loads(args.continuous_response.read_text())
+        continuous_response = np.asarray(response.get("coefficients"), dtype=np.float64)
+        if (response.get("method") != "continuous-force-prior-acceleration"
+                or continuous_response.shape != (18,) or not np.isfinite(continuous_response).all()):
+            parser.error("Provide 18 finite coefficients for the continuous brake force simulator.")
     torch.set_num_threads(1)
     driver = SemanticDriver(args.checkpoint, "cpu")
     policy = driver.policy
@@ -331,7 +380,7 @@ def main():
 
     replay_reward = {"crossing_penalty": args.crossing_penalty, "restart_weight": args.restart_weight,
                      "clearance_weight": args.clearance_weight, "measured_response": measured_response,
-                     "short_gap_cost": args.short_gap_cost}
+                     "continuous_response": continuous_response, "short_gap_cost": args.short_gap_cost}
     env = DummyVecEnv([lambda: SpacingReplay(training, readout_scale=args.readout_scale, train_hazard=args.train_hazard,
                                              fixed_gain_fraction=args.fixed_gain_training_fraction, **replay_reward)
                        for _ in range(8)])
@@ -364,12 +413,16 @@ def main():
               "training_restart_weight": args.restart_weight, "training_clearance_weight": args.clearance_weight}
     if measured_response is not None:
         result["measured_response"] = measured_response.tolist()
+    if continuous_response is not None:
+        result["continuous_response"] = continuous_response.tolist()
+    has_response = measured_response is not None or continuous_response is not None
+    if has_response:
         result["fixed_gain_training_fraction"] = args.fixed_gain_training_fraction
     if args.train_hazard:
         result["train_hazard"] = True
     if args.short_gap_cost:
         result["training_short_gap_cost"] = args.short_gap_cost
-    fixed_gain_reward = replay_reward | {"measured_response": None}
+    fixed_gain_reward = replay_reward | {"measured_response": None, "continuous_response": None}
     try:
         for _ in range(args.rounds):
             agent.learn(8192, reset_num_timesteps=False)
@@ -397,7 +450,7 @@ def main():
                     else:
                         offset = args.readout_scale * agent.policy.action_net(features).squeeze(1).numpy()
                     physics[key] = simulate_offsets(track, offset, **replay_reward)
-                    if measured_response is not None:
+                    if has_response:
                         fixed_gain_physics[key] = simulate_offsets(track, offset, **fixed_gain_reward)
             round_result = {"file": name, "steps": agent.num_timesteps, "metrics": measures, "physics_replay": physics}
             if fixed_gain_physics:
