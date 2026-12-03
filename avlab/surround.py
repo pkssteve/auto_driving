@@ -23,8 +23,8 @@ CAMERA_NAMES = tuple(mount.name for mount in MOUNTS)
 NEAR_DISTANCE_M = 15.0
 
 
-def vehicle_rays(stride=DEPTH_STRIDE):
-    height, width, _ = IMAGE_SHAPE
+def vehicle_rays(stride=DEPTH_STRIDE, *, image_shape=IMAGE_SHAPE):
+    height, width, _ = image_shape
     v, u = torch.meshgrid(torch.arange(0, height, stride), torch.arange(0, width, stride), indexing="ij")
     directions = []
     for mount in MOUNTS:
