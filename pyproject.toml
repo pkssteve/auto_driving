@@ -12,6 +12,7 @@ dependencies = ["gymnasium==1.2.3", "numpy>=1.26,<3", "stable-baselines3==2.7.0"
 metadrive = ["metadrive-simulator==0.4.3"]
 carla = ["carla==0.9.15", "numpy<2"]
 semantic-replay = ["scipy>=1.10,<2"]
+reconstruction = ["matplotlib>=3.8,<4", "opencv-python-headless>=4.8,<6"]
 
 [tool.setuptools.packages.find]
 include = ["avlab*"]
