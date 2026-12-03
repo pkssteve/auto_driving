@@ -144,6 +144,7 @@ def load_recorded_pedals(args):
         "lane_runway_m": args.lane_runway_m, "lane_start_offset_m": args.lane_start_offset,
         "lane_start_heading_deg": args.lane_start_heading, "sun_altitude_deg": args.sun_altitude,
         "approach_prepare_progress_m": args.approach_prepare_progress,
+        "friction_force_gain_mps2": getattr(args, "friction_force_gain", None),
     }
     mismatches = [key for key, value in settings.items() if report.get(key) != value]
     if report.get("omitted_exposure_ticks", []) != args.omit_exposure:
@@ -388,10 +389,14 @@ def main():
                         help="Use fixed daylight exposure when testing camera repeatability.")
     parser.add_argument("--fixed-forward-gear", action="store_true",
                         help="Hold the simulated ego vehicle in its forward gear for drivetrain experiments.")
+    parser.add_argument("--friction-force-gain", type=float,
+                        help="Use an experimental continuous friction force in m/s² at full brake input.")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if min(args.camera_every, args.event_ticks) < 1 or not (args.model or args.references):
         parser.error("Specify model(s) or --references and positive tick settings.")
+    if args.friction_force_gain is not None and (not np.isfinite(args.friction_force_gain) or args.friction_force_gain <= 0.):
+        parser.error("--friction-force-gain must be finite and positive.")
     if (args.omit_exposure and not args.model) or any(
             tick <= 0 or tick >= args.event_ticks or tick % args.camera_every for tick in args.omit_exposure):
         parser.error("Omit exposures only on scheduled ticks after the first observation in a model trial.")
@@ -519,6 +524,7 @@ def main():
                     "capture_only_rendering": args.capture_only_rendering,
                     "fixed_camera_exposure": args.fixed_camera_exposure,
                     "fixed_forward_gear": args.fixed_forward_gear,
+                    "friction_force_gain_mps2": args.friction_force_gain,
                     "matched_live_start": str(args.match_start_report) if args.match_start_report else None,
                     "matched_start_progress_tolerance_m": (args.match_start_progress_tolerance
                                                           if args.match_start_report or args.recorded_pedals else None),

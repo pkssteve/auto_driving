@@ -30,7 +30,8 @@ def environment(args, camera, rig=None):
     return CarlaEnv(args.town, args.scenario, camera, args.host, args.port, args.horizon,
                     args.randomize, camera_rig=selected, depth_supervision=getattr(args, "depth_supervision", False),
                     camera_every=getattr(args, "camera_every", 1), longitudinal_control=args.longitudinal_control,
-                    semantic_supervision=getattr(args, "semantic_supervision", False))
+                    semantic_supervision=getattr(args, "semantic_supervision", False),
+                    friction_force_gain=getattr(args, "friction_force_gain", None))
 
 
 def save_video(path, frames, fps=round(1 / DT)):
@@ -264,6 +265,7 @@ def run(args):
                 "world_steering": args.world_steering if driver is not None else None,
                 "mapped_stop_envelope": mapped_stop,
                 "longitudinal_control": args.longitudinal_control,
+                "friction_force_gain_mps2": base.friction_force_gain,
                 "actuation_fields": ACTUATION_FIELDS if recording and args.longitudinal_control != "legacy" else None,
                 "randomized_vehicle_and_weather": args.randomize,
                 "model": str(args.model) if args.model else None,
@@ -291,6 +293,7 @@ def train_ppo(args):
         "resume": str(args.resume) if args.resume else None,
         "randomized_vehicle_and_weather": args.randomize,
         "longitudinal_control": args.longitudinal_control,
+        "friction_force_gain_mps2": base.friction_force_gain,
     }
     write_json(args.output / "training.json", settings)
     try:
@@ -332,6 +335,8 @@ def main():
         sub.add_argument("--camera-rig", choices=CAMERA_RIGS)
         sub.add_argument("--randomize", action="store_true")
         sub.add_argument("--longitudinal-control", choices=CONTROL_MODES, default="legacy")
+        sub.add_argument("--friction-force-gain", type=float,
+                         help="Use an experimental continuous friction force in m/s² at full brake input.")
         if name == "train-ppo":
             sub.set_defaults(func=train_ppo)
             sub.add_argument("--steps", type=int, default=10240)
@@ -404,6 +409,9 @@ def main():
                  "depth_epochs", "policy_epochs", "semantic_epochs", "threads"):
         if hasattr(args, name) and getattr(args, name) < 1:
             cli.error(f"--{name.replace('_', '-')} must be positive.")
+    if getattr(args, "friction_force_gain", None) is not None and (args.longitudinal_control != "pedals"
+            or not np.isfinite(args.friction_force_gain) or args.friction_force_gain <= 0.):
+        cli.error("--friction-force-gain needs direct pedals and a finite, positive gain.")
     if args.command == "eval":
         if bool(args.model) != (args.mode in ("state", "residual")):
             cli.error("--model is required for state and residual evaluation only.")

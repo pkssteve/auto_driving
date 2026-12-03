@@ -94,7 +94,8 @@ class CarlaEnv(gym.Env):
 
     def __init__(self, town, scenario, camera=False, host="127.0.0.1", port=2000,
                  horizon=600, randomize=False, *, camera_rig=SINGLE_CAMERA, depth_supervision=False, camera_every=1,
-                 longitudinal_control="legacy", semantic_supervision=False, fixed_forward_gear=False):
+                 longitudinal_control="legacy", semantic_supervision=False, fixed_forward_gear=False,
+                 friction_force_gain=None):
         if scenario not in (*SCENARIOS, "mixed"):
             raise ValueError(f"Unknown scenario {scenario}")
         self.town, self.scenario, self.camera_enabled = town, scenario, camera
@@ -118,7 +119,11 @@ class CarlaEnv(gym.Env):
         self.randomize = randomize
         if longitudinal_control not in CONTROL_MODES:
             raise ValueError(f"Unknown longitudinal control mode {longitudinal_control}")
+        if friction_force_gain is not None and (longitudinal_control != "pedals"
+                                                or not np.isfinite(friction_force_gain) or friction_force_gain <= 0.):
+            raise ValueError("A positive finite friction force gain requires direct pedal control.")
         self.longitudinal_control = longitudinal_control
+        self.friction_force_gain = friction_force_gain
         self.regenerative_decel_mps2 = 0.0
         self.drive_gearing = {"manual_gear_shift": True, "gear": 1} if fixed_forward_gear else {}
         if longitudinal_control == "pedals":
@@ -485,15 +490,24 @@ class CarlaEnv(gym.Env):
         else:
             pedals = speed_control_pedals(target_speed(action[1]), abs(forward_speed),
                                           regenerative=self.longitudinal_control == "one-pedal")
+        regen = pedals.regenerative_decel_mps2 if forward_speed != 0 else 0.0
+        native_brake = pedals.friction_brake
+        friction_decel = 0.0
+        if self.friction_force_gain is not None:
+            # Limit the combined requested force to removing the current longitudinal momentum in one tick.
+            # The vehicle still receives the native tire, suspension, and collision dynamics.
+            remaining = max(0., abs(forward_speed) / DT - regen)
+            friction_decel = min(remaining, self.friction_force_gain * native_brake)
+            native_brake = 0.0
         self.ego.apply_control(carla.VehicleControl(
             steer=steer,
-            throttle=pedals.accelerator, brake=pedals.friction_brake, hand_brake=pedals.hand_brake,
+            throttle=pedals.accelerator, brake=native_brake, hand_brake=pedals.hand_brake,
             **self.drive_gearing,
         ))
-        regen = pedals.regenerative_decel_mps2 if forward_speed != 0 else 0.0
-        if regen > 0:
+        total_decel = regen + friction_decel
+        if total_decel > 0:
             forward = self.state["forward"]
-            braking_force = -self.ego_mass * regen * float(np.sign(forward_speed))
+            braking_force = -self.ego_mass * total_decel * float(np.sign(forward_speed))
             self.ego.add_force(carla.Vector3D(forward.x * braking_force, forward.y * braking_force,
                                              forward.z * braking_force))
         self._move_hazard()
@@ -536,4 +550,6 @@ class CarlaEnv(gym.Env):
             "actuation": dict(zip(ACTUATION_FIELDS, (steer, pedals.accelerator, pedals.friction_brake,
                                                      regen, pedals.hand_brake))),
         }
+        if self.friction_force_gain is not None:
+            info["actuation"]["friction_force_decel_mps2"] = friction_decel
         return obs, float(reward), terminated, truncated, info

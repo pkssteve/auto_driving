@@ -211,6 +211,7 @@ def main():
                               pedestrian_release_delay=None, capture_only_rendering=False,
                               fixed_camera_exposure=report.get("fixed_camera_exposure", False),
                               fixed_forward_gear=report.get("fixed_forward_gear", False),
+                              friction_force_gain=report.get("friction_force_gain_mps2"),
                               camera_every=round(report["camera_period_s"] / DT))
     env = MovingHazardEnv(options, episode["scenario"])
     try:
