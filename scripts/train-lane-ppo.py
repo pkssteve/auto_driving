@@ -152,13 +152,16 @@ class LaneDynamics(VecEnv):
     def step_async(self, actions):
         self.pending = actions[:, 0]
 
+    def _advance_speed(self):
+        speed_change = .026 * (self.target_speed - self.speed)
+        self.regen = (-speed_change / DT).clip(0, REGEN_DECEL_MPS2)
+        self.speed += speed_change
+
     def step_wait(self):
         steer = self.pending.clip(-.75, .75)
         reference = 1.1 * self.data[:, 2] / LANE_POSE_SCALE[2]
         self.wheel += self.steering_response * (self.steering_gain * steer - self.wheel)
-        speed_change = .026 * (self.target_speed - self.speed)
-        self.regen = (-speed_change / DT).clip(0, REGEN_DECEL_MPS2)
-        self.speed += speed_change
+        self._advance_speed()
         forward = self.speed * DT
         self.travelled_m += forward * np.cos(self.heading)
         self.lateral += forward * np.sin(self.heading)

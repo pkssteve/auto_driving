@@ -24,6 +24,7 @@ class DistanceProfile(NamedTuple):
     road_curvature: np.ndarray
     lateral: np.ndarray
     route: tuple | str
+    motion: tuple[np.ndarray, np.ndarray] | None = None
 
 
 @torch.inference_mode()
@@ -39,7 +40,7 @@ def observation_errors(encoder, recordings, recorded_drive, annotations):
 
 
 @torch.inference_mode()
-def distance_profiles(encoder, recordings, recorded_drive, annotations):
+def distance_profiles(encoder, recordings, recorded_drive, annotations, *, include_motion=False):
     """Pair camera residuals with distance and the lane shape at the same exposures."""
     profiles = {}
     for folder in recordings:
@@ -72,17 +73,40 @@ def distance_profiles(encoder, recordings, recorded_drive, annotations):
         road, lane = (route.get(key) for key in ("start_road_id", "start_lane_id"))
         group = (report.get("town"), road, lane, episode["seed"],
                  round(states[0]["ego_progress_m"], 1)) if road is not None else str(folder)
+        motion = None
+        if include_motion:
+            speed = np.asarray([state["ego_speed_mps"] for state in states], dtype=np.float64)
+            regen = np.asarray([states[1].get("observed_regenerative_decel_mps2"),
+                                *(state.get("regenerative_decel_mps2") for state in states[1:])], dtype=np.float64)
+            seconds = np.asarray([0., *(state["time_s"] for state in states[1:])])
+            if (not np.isfinite(speed).all() or not np.isfinite(regen).all()
+                    or (speed < 0).any() or (regen < 0).any()
+                    or not np.allclose(np.diff(seconds), report["dt_s"], rtol=0., atol=1e-6)
+                    or not np.isclose(report["dt_s"], .05, rtol=0., atol=1e-6)):
+                raise ValueError(f"Recorded motion requires nonnegative per-tick speed and regen in {folder}.")
+            motion = speed, regen
         profiles[str(folder)] = DistanceProfile(distance, residual[index], lookahead_curve[index],
-                                                road_curve[index], lateral[index], group)
+                                                road_curve[index], lateral[index], group, motion)
     return profiles
 
 
-def distance_dynamics(base, profiles, *, pose_conditioned=False):
+def distance_dynamics(base, profiles, *, pose_conditioned=False, motion_weight=0.):
     """Replay the lane shape and correlated camera errors together along each trip."""
     grouped = defaultdict(list)
     for index, profile in enumerate(profiles):
         grouped[profile.route if pose_conditioned else index].append(profile)
     groups = tuple(grouped.values())
+    if motion_weight:
+        if any(row.motion is None for row in profiles):
+            raise ValueError("All recorded routes must include motion telemetry.")
+        motion_indices = {id(row): i for i, row in enumerate(profiles)}
+        group_motion = tuple(np.asarray([motion_indices[id(row)] for row in group]) for group in groups)
+        lengths = np.asarray([len(row.motion[0]) for row in profiles])
+        max_ticks = int(lengths.max())
+        speed_traces = np.stack([np.pad(row.motion[0], (0, max_ticks - len(row.motion[0])), mode="edge")
+                                 for row in profiles])
+        regen_traces = np.stack([np.pad(row.motion[1], (0, max_ticks - len(row.motion[1])), mode="edge")
+                                 for row in profiles])
 
     class DistanceDynamics(base):
         def __init__(self, count, seed, *, clean_probability=0., **kwargs):
@@ -91,6 +115,9 @@ def distance_dynamics(base, profiles, *, pose_conditioned=False):
             self.use_residual = np.ones(count, dtype=bool)
             self.residual = np.zeros((count, 3), dtype=np.float32)
             self.clean_probability = clean_probability
+            if motion_weight:
+                self.motion_clip = np.zeros(count, dtype=np.intp)
+                self.motion_rng = np.random.default_rng(np.random.SeedSequence([seed, 25291]))
             super().__init__(count, seed, **kwargs)
 
         def _start(self, mask):
@@ -99,6 +126,22 @@ def distance_dynamics(base, profiles, *, pose_conditioned=False):
             self.recording[mask] = self.rng.integers(len(groups), size=count)
             self.direction[mask] = self.rng.choice([-1., 1.], size=count)
             self.use_residual[mask] = self.rng.random(count) >= self.clean_probability
+            if motion_weight:
+                for group, candidates in enumerate(group_motion):
+                    selected = mask & (self.recording == group)
+                    self.motion_clip[selected] = self.motion_rng.choice(candidates, size=int(selected.sum()))
+                clips = self.motion_clip[mask]
+                self.speed[mask] = (1. - motion_weight) * self.speed[mask] + motion_weight * speed_traces[clips, 0]
+                self.regen[mask] = motion_weight * regen_traces[clips, 0]
+
+        def _advance_speed(self):
+            super()._advance_speed()
+            if motion_weight:
+                next_tick = self.ticks + 1
+                available = next_tick < lengths[self.motion_clip]
+                index = self.motion_clip[available], next_tick[available]
+                self.speed[available] = (1. - motion_weight) * self.speed[available] + motion_weight * speed_traces[index]
+                self.regen[available] = (1. - motion_weight) * self.regen[available] + motion_weight * regen_traces[index]
 
         def _observe(self):
             fresh = self._fresh_exposures()
@@ -243,6 +286,10 @@ def main():
                         help="Replay each measured lane shape and observation error against distance travelled.")
     parser.add_argument("--pose-conditioned", action="store_true",
                         help="Weight recordings of the same lane by their proximity to the current lateral offset.")
+    parser.add_argument("--recorded-motion-weight", type=float, default=0.,
+                        help="Mix recorded per-tick speed and applied regen with synthetic training dynamics.")
+    parser.add_argument("--validate-recorded-motion", action="store_true",
+                        help="Also evaluate each held lane using its actual longitudinal telemetry.")
     parser.add_argument("--independent-start-poses", type=float, nargs=2, metavar=("OFFSET_M", "HEADING_DEG"),
                         help="Vary lateral offset and heading independently within symmetric limits.")
     parser.add_argument("--steering-response", type=float, nargs=2, default=(.36, .90), metavar=("MIN", "MAX"),
@@ -271,6 +318,10 @@ def main():
         parser.error("Validation burst comparisons require a nonzero validation dropout rate.")
     if args.pose_conditioned and not args.distance_profiles:
         parser.error("--pose-conditioned requires --distance-profiles.")
+    if not 0. <= args.recorded_motion_weight <= 1.:
+        parser.error("Recorded motion weight must be between zero and one.")
+    if (args.recorded_motion_weight or args.validate_recorded_motion) and not args.distance_profiles:
+        parser.error("Recorded motion requires --distance-profiles.")
 
     torch.set_num_threads(1)
     code = Path(__file__).parent
@@ -301,11 +352,17 @@ def main():
     recordings = distance_profiles if args.distance_profiles else observation_errors
     rollout = distance_dynamics if args.distance_profiles else recorded_dynamics
     rollout_options = {"pose_conditioned": args.pose_conditioned} if args.distance_profiles else {}
-    training = recordings(encoder, args.train_drive, adapter["recorded_drive"], annotations)
-    validation = recordings(encoder, args.validation_drive, adapter["recorded_drive"], annotations)
+    training_options = {"include_motion": True} if args.recorded_motion_weight else {}
+    validation_options = {"include_motion": True} if args.validate_recorded_motion else {}
+    training = recordings(encoder, args.train_drive, adapter["recorded_drive"], annotations, **training_options)
+    validation = recordings(encoder, args.validation_drive, adapter["recorded_drive"], annotations, **validation_options)
     dynamics = lab["LaneDynamics"]
-    recorded = rollout(dynamics, list(training.values()), **rollout_options)
+    motion_options = {"motion_weight": args.recorded_motion_weight} if args.recorded_motion_weight else {}
+    recorded = rollout(dynamics, list(training.values()), **rollout_options, **motion_options)
     evaluators = {name: rollout(dynamics, [recording], **rollout_options) for name, recording in validation.items()}
+    if args.validate_recorded_motion:
+        evaluators.update({f"{name}/recorded-motion": rollout(dynamics, [recording], **rollout_options, motion_weight=1.)
+                           for name, recording in validation.items()})
     evaluators["clean_geometry"] = dynamics
     limit = model.policy.steering_limit
     env = recorded(32, 4827, clean_probability=.20, period=7, steering_limit=limit, steer_cost=.50,
@@ -330,7 +387,9 @@ def main():
               "validation_dropout_burst": args.validation_dropout_burst,
               "preserve_departures": args.preserve_departures,
               "independent_start_poses_m_deg": args.independent_start_poses,
-              "distance_profiles": args.distance_profiles, "pose_conditioned": args.pose_conditioned}
+              "distance_profiles": args.distance_profiles, "pose_conditioned": args.pose_conditioned,
+              "recorded_motion_weight": args.recorded_motion_weight,
+              "validate_recorded_motion": args.validate_recorded_motion}
     best = -np.inf
     reference_departures = {}
     for index in range(args.rounds + 1):
