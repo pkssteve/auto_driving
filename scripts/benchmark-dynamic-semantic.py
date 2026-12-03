@@ -150,6 +150,8 @@ def load_recorded_pedals(args):
         mismatches.append("omitted_exposure_ticks")
     if report.get("fixed_camera_exposure", False) != args.fixed_camera_exposure:
         mismatches.append("fixed_camera_exposure")
+    if report.get("fixed_forward_gear", False) != args.fixed_forward_gear:
+        mismatches.append("fixed_forward_gear")
     if mismatches or report.get("recorded_pedals"):
         raise ValueError(f"Recorded pedals require a policy-controlled reference with matching settings: {mismatches}")
     episodes = {}
@@ -384,6 +386,8 @@ def main():
                         help="Render the exposure tick and two preceding physics ticks.")
     parser.add_argument("--fixed-camera-exposure", action="store_true",
                         help="Use fixed daylight exposure when testing camera repeatability.")
+    parser.add_argument("--fixed-forward-gear", action="store_true",
+                        help="Hold the simulated ego vehicle in its forward gear for drivetrain experiments.")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if min(args.camera_every, args.event_ticks) < 1 or not (args.model or args.references):
@@ -514,6 +518,7 @@ def main():
                     "approach_prepare_progress_m": args.approach_prepare_progress,
                     "capture_only_rendering": args.capture_only_rendering,
                     "fixed_camera_exposure": args.fixed_camera_exposure,
+                    "fixed_forward_gear": args.fixed_forward_gear,
                     "matched_live_start": str(args.match_start_report) if args.match_start_report else None,
                     "matched_start_progress_tolerance_m": (args.match_start_progress_tolerance
                                                           if args.match_start_report or args.recorded_pedals else None),

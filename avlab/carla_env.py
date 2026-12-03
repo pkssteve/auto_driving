@@ -94,7 +94,7 @@ class CarlaEnv(gym.Env):
 
     def __init__(self, town, scenario, camera=False, host="127.0.0.1", port=2000,
                  horizon=600, randomize=False, *, camera_rig=SINGLE_CAMERA, depth_supervision=False, camera_every=1,
-                 longitudinal_control="legacy", semantic_supervision=False):
+                 longitudinal_control="legacy", semantic_supervision=False, fixed_forward_gear=False):
         if scenario not in (*SCENARIOS, "mixed"):
             raise ValueError(f"Unknown scenario {scenario}")
         self.town, self.scenario, self.camera_enabled = town, scenario, camera
@@ -120,6 +120,7 @@ class CarlaEnv(gym.Env):
             raise ValueError(f"Unknown longitudinal control mode {longitudinal_control}")
         self.longitudinal_control = longitudinal_control
         self.regenerative_decel_mps2 = 0.0
+        self.drive_gearing = {"manual_gear_shift": True, "gear": 1} if fixed_forward_gear else {}
         if longitudinal_control == "pedals":
             self.action_space = gym.spaces.Box(np.array([-1, 0, 0], dtype=np.float32), 1.0, dtype=np.float32)
         else:
@@ -260,7 +261,7 @@ class CarlaEnv(gym.Env):
                 self._keep(self.ego)
                 self.route = route
                 self._configure_vehicle()
-                self.ego.apply_control(carla.VehicleControl(brake=1.0))
+                self.ego.apply_control(carla.VehicleControl(brake=1.0, **self.drive_gearing))
                 self.hazard = self._spawn_hazard()
                 if self.hazard is not None or self.current_scenario in ("lane", "stop"):
                     break
@@ -487,6 +488,7 @@ class CarlaEnv(gym.Env):
         self.ego.apply_control(carla.VehicleControl(
             steer=steer,
             throttle=pedals.accelerator, brake=pedals.friction_brake, hand_brake=pedals.hand_brake,
+            **self.drive_gearing,
         ))
         regen = pedals.regenerative_decel_mps2 if forward_speed != 0 else 0.0
         if regen > 0:
