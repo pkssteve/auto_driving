@@ -16,6 +16,7 @@ from avlab.longitudinal import REGEN_DECEL_MPS2
 from avlab.metrics import write_json
 from avlab.route_control import MAX_SPEED
 from avlab.semantic_world import REGEN_CONTEXT, STEERING_ANGLE_SCALE_DEG, STEERING_CONTEXT, SemanticDriver
+from avlab.steering_response import wheel_features
 
 
 DT = .05
@@ -42,7 +43,7 @@ class LaneDynamics(VecEnv):
     def __init__(self, count, seed, *, period=None, evaluation=False, steer_cost=.26, change_cost=.21,
                  steering_limit=1.0, reference_cost=0.0, horizon=HORIZON, margin_cost=0.0,
                  steering_response_range=(.36, .90), recovery_cost=0.0, independent_start_poses=None,
-                 late_offset_cost=0.0, exposure_dropout=0.0, exposure_dropout_burst=1):
+                 late_offset_cost=0.0, exposure_dropout=0.0, exposure_dropout_burst=1, calibrated_wheel=None):
         self.rng = np.random.default_rng(seed)
         self.exposure_rng = np.random.default_rng(np.random.SeedSequence([seed, 7303]))
         self.exposure_dropout = exposure_dropout
@@ -59,6 +60,7 @@ class LaneDynamics(VecEnv):
         self.margin_cost = margin_cost
         self.recovery_cost = recovery_cost
         self.steering_response_range = steering_response_range
+        self.calibrated_wheel = calibrated_wheel
         self.late_offset_cost = late_offset_cost
         self.independent_start_poses = independent_start_poses
         self.horizon = horizon
@@ -157,10 +159,18 @@ class LaneDynamics(VecEnv):
         self.regen = (-speed_change / DT).clip(0, REGEN_DECEL_MPS2)
         self.speed += speed_change
 
+    def _advance_steering(self, command):
+        if self.calibrated_wheel is None:
+            self.wheel += self.steering_response * (self.steering_gain * command - self.wheel)
+            return
+        names, coefficients = self.calibrated_wheel
+        inputs = wheel_features(np.rad2deg(self.wheel), command, self.steer, self.speed, names)
+        self.wheel[:] = np.deg2rad((inputs @ coefficients).clip(-70., 70.))
+
     def step_wait(self):
         steer = self.pending.clip(-.75, .75)
         reference = 1.1 * self.data[:, 2] / LANE_POSE_SCALE[2]
-        self.wheel += self.steering_response * (self.steering_gain * steer - self.wheel)
+        self._advance_steering(steer)
         self._advance_speed()
         forward = self.speed * DT
         self.travelled_m += forward * np.cos(self.heading)

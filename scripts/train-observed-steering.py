@@ -15,6 +15,7 @@ from torch import nn
 from avlab.lane_steering import LANE_CONTROL_HIDDEN, LANE_CONTROL_INPUTS, LANE_POSE_SCALE
 from avlab.metrics import write_json
 from avlab.semantic_world import SemanticDriver
+from avlab.steering_response import WHEEL_FEATURES
 
 
 class DistanceProfile(NamedTuple):
@@ -294,6 +295,10 @@ def main():
                         help="Vary lateral offset and heading independently within symmetric limits.")
     parser.add_argument("--steering-response", type=float, nargs=2, default=(.36, .90), metavar=("MIN", "MAX"),
                         help="Range of the steering command fraction applied per simulator step during training.")
+    parser.add_argument("--wheel-calibration", type=Path,
+                        help="Use a held-out-validated front-wheel response in both training and evaluation.")
+    parser.add_argument("--wheel-model", default="conditioned_and_delayed",
+                        help="Model name in the recorded steering response report.")
     parser.add_argument("--exposure-dropout", type=float, default=0.,
                         help="Probability of keeping the previous reconstructed lane observation at a scheduled exposure.")
     parser.add_argument("--validation-exposure-dropout", type=float, default=0.,
@@ -329,6 +334,15 @@ def main():
     if args.horizon_ticks is not None and args.horizon_ticks < lab["HORIZON"]:
         parser.error(f"The extended horizon must be at least {lab['HORIZON']} ticks.")
     dynamics_options = {} if args.horizon_ticks is None else {"horizon": args.horizon_ticks}
+    if args.wheel_calibration is not None:
+        registry = json.loads(args.wheel_calibration.read_text())["models"]
+        response = registry.get(args.wheel_model, {})
+        names = response.get("features", [])
+        weights = np.asarray(response.get("weights", []), dtype=np.float64)
+        if (not names or not set(names) <= set(WHEEL_FEATURES)
+                or weights.shape != (len(names),) or not np.isfinite(weights).all()):
+            parser.error(f"Invalid recorded wheel model {args.wheel_model!r}.")
+        dynamics_options["calibrated_wheel"] = (tuple(names), weights)
     if args.independent_start_poses is not None:
         offset, heading = args.independent_start_poses
         if not (0. < offset <= 1.25 and 0. < heading <= 10.):
@@ -380,6 +394,8 @@ def main():
     report = {"training_exposures": {name: len(recording.distance if args.distance_profiles else recording)
                                      for name, recording in training.items()}, "rounds": [],
               "margin_cost": args.margin_cost, "steering_response": args.steering_response,
+              "wheel_calibration": ({"report": str(args.wheel_calibration), "model": args.wheel_model}
+                                    if args.wheel_calibration is not None else None),
               "recovery_cost": args.recovery_cost, "horizon_ticks": env.horizon,
               "late_offset_cost": args.late_offset_cost,
               "exposure_dropout": args.exposure_dropout, "validation_exposure_dropout": args.validation_exposure_dropout,
