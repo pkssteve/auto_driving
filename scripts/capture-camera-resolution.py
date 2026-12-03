@@ -31,13 +31,17 @@ def camera_transform(vehicle_pose, mount):
     return carla.Transform(location, carla.Rotation(pitch, yaw, roll))
 
 
-def spawn_sensors(world, pose, factor, output, *, paired_native):
+def spawn_sensors(world, pose, factor, output, *, paired_native, front_reference):
     height, width = IMAGE_SHAPE[:2]
     rig = [mount for mount in CAMERA_RIGS[MODEL_Y_2025] if mount.exterior]
+    if front_reference:
+        rig = [mount for mount in rig if mount.name in ("front_wide", "front_main", "front_bumper")]
     blueprints = world.get_blueprint_library()
     groups = (("standard", "rgb", 1), ("dense", "rgb", factor), ("depth", "depth", factor)) if paired_native else (
         ("dense", "rgb", factor),
     )
+    if front_reference:
+        groups = (("dense", "rgb", factor), ("depth", "depth", factor))
     for mode, kind, scale in groups:
         for mount in rig:
             blueprint = blueprints.find(f"sensor.camera.{kind}")
@@ -80,8 +84,11 @@ def main():
     parser.add_argument("--spawn-index", type=int, default=0)
     parser.add_argument("--tick", type=int, default=35)
     parser.add_argument("--factor", type=int, choices=(2, 3), default=2)
-    parser.add_argument("--dense-rgb-only", action="store_true",
-                        help="Capture eight native dense RGB views and construct the comparison baseline by area downsampling.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dense-rgb-only", action="store_true",
+                      help="Capture eight native dense RGB views and construct the comparison baseline by area downsampling.")
+    mode.add_argument("--front-reference", action="store_true",
+                      help="Capture synchronized RGB and reference depth from the three forward-facing cameras.")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     client = carla.Client("127.0.0.1", args.port)
@@ -129,7 +136,8 @@ def main():
                 actor.set_simulate_physics(False)
                 objects.append(actor)
                 staged.append(kind)
-        rig = spawn_sensors(world, pose, args.factor, sensors, paired_native=not args.dense_rgb_only)
+        low_is_native = not (args.dense_rgb_only or args.front_reference)
+        rig = spawn_sensors(world, pose, args.factor, sensors, paired_native=low_is_native, front_reference=args.front_reference)
         sequence = []
         for _ in range(5):
             sequence.append(world.tick())
@@ -137,7 +145,7 @@ def main():
         frame = sequence[-3]
         frames = collect(sensors, frame)
         captured = {mode: np.stack([frames[mode, mount.name] for mount in rig]) for mode in {key[0] for key in frames}}
-        if args.dense_rgb_only:
+        if not low_is_native:
             height, width, _ = IMAGE_SHAPE
             scale = args.factor
             captured["standard"] = captured["dense"].reshape(len(rig), height, scale, width, scale, 3).mean(axis=(2, 4)).round().astype(np.uint8)
@@ -145,7 +153,7 @@ def main():
         with args.output.open("xb") as target:
             np.savez_compressed(target, names=np.array([mount.name for mount in rig]), frame=np.array(frame),
                                 staged_actors=np.array(staged, dtype=str),
-                                native_standard=np.array(not args.dense_rgb_only), town=np.array(args.town), **captured)
+                                native_standard=np.array(low_is_native), town=np.array(args.town), **captured)
         print(f"Captured {len(rig)} synchronized native camera views in CARLA frame {frame}.", flush=True)
     finally:
         for sensor, _ in sensors.values():
