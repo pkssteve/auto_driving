@@ -12,9 +12,11 @@ from stable_baselines3.common.callbacks import BaseCallback
 from stable_baselines3.common.policies import ActorCriticPolicy
 from torch import nn
 
+from seoul_driving_env.camera_rig import MODEL_Y_2025, policy_camera_names
+from seoul_driving_env.electric_vehicle import ElectricConditions
+
 from avlab.carla_env import DT
 from avlab.dynamic_carla import MovingHazardEnv
-from avlab.electric_vehicle import ElectricConditions
 from avlab.lane_steering import SteeringRange
 from avlab.metrics import write_json
 from avlab.route_control import navigation_steering
@@ -172,6 +174,14 @@ def initialize_steering(driver, captures, regularization=0.05):
         driver.reset()
         with np.load(path, allow_pickle=False) as capture:
             ticks = capture["ticks"]
+            if "demonstrated_actions" in capture:
+                if (ticks.ndim != 1 or not np.issubdtype(ticks.dtype, np.integer)
+                        or np.any(ticks < 0) or np.any(ticks >= len(capture["speed"]))
+                        or np.any(np.diff(ticks) <= 0)):
+                    raise ValueError(f"Manual camera ticks must index strictly increasing control rows in {path}.")
+                if ("camera_names" in capture
+                        and tuple(capture["camera_names"]) != policy_camera_names(MODEL_Y_2025)):
+                    raise ValueError(f"Manual recording has a different surround camera order in {path}.")
             speeds = capture["speed"][ticks]
             if "measured_speed_mps" in capture:
                 speeds = [driver.observed_speed(nav, measured) for nav, measured in
@@ -198,25 +208,29 @@ def initialize_steering(driver, captures, regularization=0.05):
                 scene = driver.observe(rgb, speed, time_s=tick * dt)
                 inputs = driver.policy_features(*scene, speed, steering_angle_deg=angle,
                                                 regenerative_decel_mps2=regen)
-                features.append(driver.policy.head[:2](inputs)[0])
+                features.append(driver.policy.head[:2](driver.policy.steering_features(inputs))[0])
                 driver.control(*scene, speed, steering_angle_deg=angle, regenerative_decel_mps2=regen)
     if not features:
         raise ValueError("Imitation initialization requires at least one synchronized camera observation.")
     design = torch.stack(features).double()
     design = torch.cat((design, torch.ones_like(design[:, :1])), dim=1)
-    teacher = torch.from_numpy(np.concatenate(targets)).double().clamp(-0.75, 0.75)
+    scale = driver.policy.steering_limit
+    limit = min(.75, scale)
+    teacher = torch.from_numpy(np.concatenate(targets)).double().clamp(-limit, limit)
+    teacher_logits = (teacher / scale).clamp(-.999999, .999999).atanh()
     steer = driver.policy.head[2]
     weights = torch.cat((steer.weight[0], steer.bias[0:1])).double()
-    before = (design @ weights).tanh()
+    before = ((design @ weights).tanh() * scale).clamp(-limit, limit)
     gram = design @ design.T
     gram.diagonal().add_(regularization)
-    weights += design.T @ torch.linalg.solve(gram, teacher.atanh() - design @ weights)
+    weights += design.T @ torch.linalg.solve(gram, teacher_logits - design @ weights)
     steer.weight[0].copy_(weights[:-1])
     steer.bias[0].copy_(weights[-1])
+    after = ((design @ weights).tanh() * scale).clamp(-limit, limit)
     return {
         "frames": len(teacher),
         "steering_mae_before": float((before - teacher).abs().mean()),
-        "steering_mae_after": float(((design @ weights).tanh() - teacher).abs().mean()),
+        "steering_mae_after": float((after - teacher).abs().mean()),
     }
 
 

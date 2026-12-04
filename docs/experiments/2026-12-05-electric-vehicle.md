@@ -18,12 +18,14 @@
 
 ## 수동 운전과 녹화
 
-CARLA 0.9.15를 실행한 환경에서 다음 명령으로 운전석 화면을 연다.
+수동 운전과 전기차 물리는 3D 환경 저장소에서 제공한다. CARLA 0.9.15가
+실행 중인 머신에서 환경 패키지의 콘솔을 시작한다.
 
 ```bash
-PYTHONPATH=. python scripts/drive-electric.py --carla-port 2000 --output runs/manual-session-01
+python -m seoul_driving_env.manual --carla-port 2000 --output runs/manual-session-01
 ```
 
 같은 머신에서 `http://127.0.0.1:8765`를 열고 W/A/S/D 또는 화면 버튼으로 조작한다. 녹화를 켜면 각 틱의 조향·엑셀·브레이크와 차량 상태를 기록한다. 동기화된 틱에는 실외 카메라 프레임 8장이 함께 저장되며, `ticks`가 관측과 행동을 연결한다. 기존 `--imitation <NPZ 경로>`는 수동 조향을 정책의 조향 초기화에 활용한다. 엑셀과 브레이크 라벨은 후속 모방학습용으로 보관한다.
 
 HTTP 입력, 타임아웃 제동, 카메라·행동·물리 상태 저장은 샘플 프레임으로 검증했다. CARLA 연동 재시도와 실제 수동 주행 녹화 범위는 공유 작업 기록에서 추적한다.
+[환경 저장소의 차량 인터페이스와 기록 형식](https://github.com/pkssteve/3d_world_for_driving/blob/main/docs/vehicle-simulation.md)

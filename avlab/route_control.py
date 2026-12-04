@@ -1,9 +1,7 @@
 import numpy as np
 
+from seoul_driving_env.navigation import MAX_SPEED, ROUTE_ANGLE_SCALE, STOP_GAP_SCALE
 
-ROUTE_ANGLE_SCALE = 1.4
-MAX_SPEED = 6.0
-STOP_GAP_SCALE = 40.0
 STOP_MARGIN_M = 1.7
 STOP_BRAKING_GAIN = 2.5
 

@@ -6,6 +6,12 @@
 받아 조향·엑셀·마찰 브레이크를 요청합니다. 시뮬레이터는 엑셀 해제 시의
 회생제동을 적용하고 측정 감속량을 상태로 제공합니다.
 
+CARLA의 3D 월드, 차량 물리, 조작 적용과 수동 주행 기록은 환경 저장소가
+관리합니다. 모델 저장소는 환경에서 받은 관측을 재구성하고, 정책의 조작을
+환경에 돌려주며, 학습 보상과 모방학습을 정의합니다. CARLA 기능은
+`uv pip install -e '.[carla]'`로 설치하며 검증에 사용한 환경 버전이 함께 설치됩니다.
+[3D 환경 및 차량 시뮬레이션](https://github.com/pkssteve/3d_world_for_driving)
+
 ## 폴더와 실행 진입점
 
 | 위치 | 역할 |
@@ -17,7 +23,7 @@
 | `scripts/run-camera.sh` | 전용 CARLA 서버 시작, RGB 정책 학습·평가, 서버 정리 |
 | `scripts/runpod-pilot.sh` | Runpod 네트워크 볼륨에 전송 확인용 파일과 GPU 파일럿 결과 저장 |
 | `scripts/camera-experiment.sh` | 단일 카메라 모방학습과 PPO 적용 전후의 폐루프 비교 |
-| `avlab/camera_rig.py` | Model Y 주니퍼 카메라 장착 위치와 렌즈 설정 |
+| `avlab/camera_rig.py` | 환경 패키지에서 가져오는 공용 카메라 설정 |
 | `scripts/camera-world-experiment.sh` | RGB에서 3D 점유 격자를 재구성하는 정책 학습 및 평가 |
 | `runs/` | 모델, 실행 로그, 에피소드별 JSON 및 영상 |
 

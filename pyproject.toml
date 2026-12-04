@@ -10,7 +10,7 @@ dependencies = ["gymnasium==1.2.3", "numpy>=1.26,<3", "stable-baselines3==2.7.0"
 
 [project.optional-dependencies]
 metadrive = ["metadrive-simulator==0.4.3"]
-carla = ["carla==0.9.15", "numpy<2"]
+carla = ["seoul-driving-env[carla] @ git+https://github.com/pkssteve/3d_world_for_driving.git@077fc0f96f9f2e3339c8b632f6260382ca729b82"]
 semantic-replay = ["scipy>=1.10,<2"]
 reconstruction = ["matplotlib>=3.8,<4", "opencv-python-headless>=4.8,<6"]
 

@@ -594,13 +594,19 @@ class SemanticPedalPolicy(nn.Module):
             features = torch.cat((features, self.steering_lane_readout(latent)), dim=1)
         return features
 
+    def steering_features(self, features):
+        context = features[:, :self.base_feature_count]
+        if self.steering_lane_readout is not None:
+            context = context.clone()
+            context[:, -LANE_CONTROL_INPUTS:-3] = features[:, -3:]
+        return context
+
     def speed_adjusted_logits(self, features, speed):
         context = features[:, :self.base_feature_count]
         logits = self.head[2](self.head[1](self.head[0](context)))
         steering = logits[:, :1]
         if self.steering_lane_readout is not None:
-            steering_context = context.clone()
-            steering_context[:, -LANE_CONTROL_INPUTS:-3] = features[:, -3:]
+            steering_context = self.steering_features(features)
             steering = self.head[2](self.head[1](self.head[0](steering_context)))[:, :1]
         excess = (speed.reshape(-1, 1) - 1.).clamp_min(0.)
         pedals = logits[:, 1:] + self.pedal_speed(excess)
