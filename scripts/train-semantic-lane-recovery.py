@@ -22,11 +22,14 @@ TRAIN_ROADS = (39, 41)
 TEST_ROADS = (35, 47, 51)
 SCALE = 0.12
 EPISODE_TICKS = 60
+CAMERA_EVERY = 14
 
 
 class LaneRecovery(gym.Env):
     def __init__(self, port, base_checkpoint, alternate_exposure=False,
-                 recovery_curriculum=False, continuous_rendering=False):
+                 recovery_curriculum=False, continuous_rendering=False, camera_every=CAMERA_EVERY):
+        if camera_every < 1:
+            raise ValueError("Camera cadence must be at least one physics tick.")
         self.driver = SemanticDriver(base_checkpoint, "cpu")
         self.action_space = gym.spaces.Box(-1., 1., (1,), dtype=np.float32)
         self.steering_feature_count = self.driver.policy.base_feature_count
@@ -36,7 +39,7 @@ class LaneRecovery(gym.Env):
                                approach_prepare_progress=23., lane_start_offset=0., lane_start_heading=0.,
                                lane_road=(39, -1), lane_runway_m=24., pedestrian_release_delay=None,
                                capture_only_rendering=not continuous_rendering,
-                               fixed_camera_exposure=True, camera_every=14)
+                               fixed_camera_exposure=True, camera_every=camera_every)
         self.sim = MovingHazardEnv(args, "lane")
         self.alternate_exposure = alternate_exposure
         self.recovery_curriculum = recovery_curriculum
