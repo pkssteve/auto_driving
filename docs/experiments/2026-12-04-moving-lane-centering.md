@@ -25,3 +25,11 @@ PYTHONPATH=. python scripts/train-semantic-lane-recovery.py \
   --port 2960 --steps 1024 --end-epoch "$(date -d '+90 minutes' +%s)" \
   --output out/center-ppo --recovery-curriculum --continuous-rendering --no-evaluation
 ```
+
+## 1920틱 후보
+
+896틱 기준에서 누적 1920틱과 PPO 업데이트 180회까지 학습했습니다. 후보 체크포인트
+SHA-256은 `e54709042067c032463a76f3a9c93f568918287c407362e962c60f1e571e1125`입니다.
+같은 3D 기록의 725틱, 6개 장면에서 차선 제거에 따른 조향 변화 P95 차이가 전부
+0.001 미만이었습니다. 동일 3D 입력에서의 최대 조향 명령 차이는 0.001648이고,
+페달 명령 차이는 0입니다. 독립 도로 시험은 이 후보를 896틱 정책과 비교합니다.
