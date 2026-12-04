@@ -1,4 +1,4 @@
-"""Compare faster 3D updates with previously scored live CARLA lane rollouts."""
+"""Compare 3D update cadence with paired live CARLA lane rollouts."""
 
 import argparse
 from hashlib import sha256
@@ -32,9 +32,10 @@ def moving_metrics(trace):
             "longest_moving_centered_s": longest * TRAIN["DT"], "stopped_ticks": stopped}
 
 
-def run_attempt(args, checkpoint, road, lateral, paint, exposure, trace_path):
+def run_attempt(args, checkpoint, condition, reconstruction_every, trace_path):
+    road, lateral, paint, exposure = condition
     env = TRAIN["LaneRecovery"](args.port, args.base_checkpoint, continuous_rendering=True,
-                                camera_every=args.camera_every)
+                                camera_every=args.camera_every, reconstruction_every=reconstruction_every)
     try:
         env.evaluation = (road, lateral, float(np.sign(lateral)) * 3.)
         env.evaluation_marking_strength = paint
@@ -76,8 +77,9 @@ def main():
     parser.add_argument("--end-epoch", type=int, required=True)
     parser.add_argument("--camera-every", type=int, default=7)
     args = parser.parse_args()
-    if not 0 < args.camera_every < TRAIN["CAMERA_EVERY"]:
-        parser.error("--camera-every must be positive and shorter than the reference camera cadence.")
+    reference_every = TRAIN["CAMERA_EVERY"]
+    if not 0 < args.camera_every < reference_every or reference_every % args.camera_every:
+        parser.error("--camera-every must divide the slower reconstruction interval.")
     original = json.loads(args.reference_scores.read_text())
     original_model = original["models"]["trained"]
     if sha256(args.checkpoint.read_bytes()).hexdigest() != original_model["sha256"]:
@@ -86,37 +88,48 @@ def main():
     checkpoint = PPO.load(args.checkpoint, device="cpu")
     args.output.mkdir(parents=True, exist_ok=False)
     report = {"reference_scores": str(args.reference_scores), "model_ticks": checkpoint.num_timesteps,
-              "model_sha256": original_model["sha256"], "reference_camera_every": TRAIN["CAMERA_EVERY"],
-              "new_camera_every": args.camera_every, "start_limits": START_LIMITS, "comparisons": {}}
+              "model_sha256": original_model["sha256"], "camera_sensor_every": args.camera_every,
+              "reference_reconstruction_every": reference_every, "new_reconstruction_every": args.camera_every,
+              "start_limits": START_LIMITS, "comparisons": {}}
+    cadence = {"reference": reference_every, "faster_reconstruction": args.camera_every}
     TRAIN["write"](args.output, report)
-    for road, lateral, paint, exposure in original["conditions"]:
+    for index, condition in enumerate(original["conditions"]):
         if time() + 240 > args.end_epoch:
             break
+        road, lateral, paint, exposure = condition
         label = f"{road}-{lateral:+.2f}-{paint:g}-{exposure}"
         existing = original["evaluation"].get(label)
         if not existing or not existing["paired_start_valid"]:
             continue
-        before = existing["trained"]
-        row = {"reference": before, "attempts": []}
+        row = {"attempts": []}
         report["comparisons"][label] = row
         for attempt in (1, 2):
             if time() + 240 > args.end_epoch:
                 break
+            runs = {}
+            roles = tuple(cadence) if (index + attempt) % 2 else tuple(reversed(cadence))
             try:
-                after = run_attempt(args, checkpoint, road, lateral, paint, exposure,
-                                    args.output / f"{label}-{attempt}.json")
+                for role in roles:
+                    row["in_progress"] = {"attempt": attempt, "role": role, "completed": runs}
+                    TRAIN["write"](args.output, report)
+                    measured = run_attempt(args, checkpoint, condition, cadence[role],
+                                           args.output / f"{label}-{attempt}-{role}.json")
+                    if measured is None:
+                        return
+                    runs[role] = measured
             except RuntimeError as error:
                 if not any(text in str(error) for text in ("image for CARLA frame", "camera advanced to frame")):
                     raise
+                row.pop("in_progress", None)
                 row["attempts"].append({"attempt": attempt, "error": str(error), "valid_start": False})
                 TRAIN["write"](args.output, report)
                 continue
-            if after is None:
-                return
+            row.pop("in_progress", None)
+            before, after = runs["reference"], runs["faster_reconstruction"]
             differences = {name: abs(before[name] - after[name]) for name in START_LIMITS}
             valid = all(difference <= START_LIMITS[name] for name, difference in differences.items())
             row["attempts"].append({"attempt": attempt, "valid_start": valid,
-                                    "start_differences": differences, "faster_camera": after})
+                                    "order": roles, "start_differences": differences, **runs})
             row["verdict"] = judge(before, after) if valid else "검증 보류"
             TRAIN["write"](args.output, report)
             print(label, row["verdict"], flush=True)

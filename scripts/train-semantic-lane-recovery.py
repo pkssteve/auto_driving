@@ -27,9 +27,15 @@ CAMERA_EVERY = 14
 
 class LaneRecovery(gym.Env):
     def __init__(self, port, base_checkpoint, alternate_exposure=False,
-                 recovery_curriculum=False, continuous_rendering=False, camera_every=CAMERA_EVERY):
+                 recovery_curriculum=False, continuous_rendering=False, camera_every=CAMERA_EVERY,
+                 reconstruction_every=None):
         if camera_every < 1:
             raise ValueError("Camera cadence must be at least one physics tick.")
+        if reconstruction_every is None:
+            reconstruction_every = camera_every
+        if reconstruction_every < camera_every or reconstruction_every % camera_every:
+            raise ValueError("Reconstruction cadence must be a positive multiple of the camera cadence.")
+        self.reconstruction_every = reconstruction_every
         self.driver = SemanticDriver(base_checkpoint, "cpu")
         self.action_space = gym.spaces.Box(-1., 1., (1,), dtype=np.float32)
         self.steering_feature_count = self.driver.policy.base_feature_count
@@ -51,7 +57,8 @@ class LaneRecovery(gym.Env):
 
     def measure(self, observation):
         speed = self.driver.observed_speed(observation["nav"][0], self.sim.state["speed"])
-        if self.frame != self.sim.camera_frame_id:
+        if self.frame is None or (self.frame != self.sim.camera_frame_id
+                                  and self.tick - self.last_capture >= self.reconstruction_every):
             geometry, semantics = self.driver.observe(observation["camera"], speed, time_s=self.tick * DT)
             self.scene = geometry, attenuate_lane_markings(semantics, self.marking_strength)
             self.frame = self.sim.camera_frame_id
