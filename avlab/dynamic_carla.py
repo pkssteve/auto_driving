@@ -30,7 +30,8 @@ class MovingHazardEnv(CarlaEnv):
         super().__init__(getattr(args, "town", "Town04"), scenario, port=args.port, horizon=800,
                          camera_rig=MODEL_Y_2025,
                          longitudinal_control="pedals", fixed_forward_gear=getattr(args, "fixed_forward_gear", False),
-                         friction_force_gain=getattr(args, "friction_force_gain", None))
+                         friction_force_gain=getattr(args, "friction_force_gain", None),
+                         electric_conditions=getattr(args, "electric_conditions", None))
         self.event_active = False
         self.pedestrian_conflict = args.pedestrian_conflict
         self.stopped_start = args.start_stopped

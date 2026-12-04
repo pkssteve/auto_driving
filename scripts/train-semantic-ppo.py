@@ -14,6 +14,7 @@ from torch import nn
 
 from avlab.carla_env import DT
 from avlab.dynamic_carla import MovingHazardEnv
+from avlab.electric_vehicle import ElectricConditions
 from avlab.lane_steering import SteeringRange
 from avlab.metrics import write_json
 from avlab.route_control import navigation_steering
@@ -165,13 +166,16 @@ class RoadTrainingLog(BaseCallback):
 
 @torch.inference_mode()
 def initialize_steering(driver, captures, regularization=0.05):
-    """Fit the steering row to recorded map-teacher labels using camera features."""
+    """Fit the steering row to synchronized manual or map-teacher labels."""
     features, targets = [], []
     for path in captures:
         driver.reset()
         with np.load(path, allow_pickle=False) as capture:
             ticks = capture["ticks"]
             speeds = capture["speed"][ticks]
+            if "measured_speed_mps" in capture:
+                speeds = [driver.observed_speed(nav, measured) for nav, measured in
+                          zip(speeds, capture["measured_speed_mps"][ticks], strict=True)]
             angles = [None] * len(ticks)
             regeneration = [None] * len(ticks)
             if driver.policy.steering_context:
@@ -182,7 +186,13 @@ def initialize_steering(driver, captures, regularization=0.05):
                 if "regenerative_decel_mps2" not in capture:
                     raise ValueError(f"A regeneration-enabled checkpoint requires applied deceleration in {path}.")
                 regeneration = capture["regenerative_decel_mps2"][ticks]
-            targets.append(navigation_steering(capture["nav"][ticks]))
+            if "demonstrated_actions" in capture:
+                actions = capture["demonstrated_actions"]
+                if actions.shape != (len(capture["speed"]), 3) or not np.isfinite(actions).all():
+                    raise ValueError(f"Manual actions must be a finite three-control row per tick in {path}.")
+                targets.append(actions[ticks, 0])
+            else:
+                targets.append(navigation_steering(capture["nav"][ticks]))
             dt = float(capture["dt_s"])
             for rgb, tick, speed, angle, regen in zip(capture["rgb"], ticks, speeds, angles, regeneration, strict=True):
                 scene = driver.observe(rgb, speed, time_s=tick * dt)
@@ -190,6 +200,8 @@ def initialize_steering(driver, captures, regularization=0.05):
                                                 regenerative_decel_mps2=regen)
                 features.append(driver.policy.head[:2](inputs)[0])
                 driver.control(*scene, speed, steering_angle_deg=angle, regenerative_decel_mps2=regen)
+    if not features:
+        raise ValueError("Imitation initialization requires at least one synchronized camera observation.")
     design = torch.stack(features).double()
     design = torch.cat((design, torch.ones_like(design[:, :1])), dim=1)
     teacher = torch.from_numpy(np.concatenate(targets)).double().clamp(-0.75, 0.75)
@@ -231,7 +243,15 @@ def main():
     parser.add_argument("--center-heading-penalty", type=float, default=0.0)
     parser.add_argument("--exploration-std", type=float, default=exp(-3.5))
     parser.add_argument("--target-kl", type=float)
+    parser.add_argument("--electric-vehicle", action="store_true")
+    parser.add_argument("--ev-ambient-c", type=float, default=20.0)
+    parser.add_argument("--ev-road-c", type=float, default=24.0)
+    parser.add_argument("--ev-initial-soc", type=float, default=.70)
+    parser.add_argument("--ev-cabin-target-c", type=float, default=22.)
     args = parser.parse_args()
+    args.electric_conditions = (ElectricConditions(
+        ambient_c=args.ev_ambient_c, road_c=args.ev_road_c, initial_soc=args.ev_initial_soc,
+        cabin_target_c=args.ev_cabin_target_c) if args.electric_vehicle else None)
     if args.rollout_steps < 2 or args.steps < args.rollout_steps or args.steps % args.rollout_steps:
         parser.error("--steps must be a positive multiple of --rollout-steps (at least two).")
     if not (0 < args.episode_ticks <= 350 and args.camera_every > 0):

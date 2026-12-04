@@ -14,6 +14,7 @@ from avlab.camera_rig import (
     CAMERA_RIGS, DEPTH_STRIDE, IMAGE_SHAPE, MAX_DEPTH_METERS, MODEL_Y_2025,
     SINGLE_CAMERA, configure_fixed_exposure, policy_camera_names,
 )
+from avlab.electric_vehicle import ElectricVehicle
 from avlab.longitudinal import ACTUATION_FIELDS, CONTROL_MODES, blend_pedals, speed_control_pedals
 from avlab.route_control import MAX_SPEED, ROUTE_ANGLE_SCALE, STOP_GAP_SCALE, route_steering, stop_speed_limit
 
@@ -95,7 +96,7 @@ class CarlaEnv(gym.Env):
     def __init__(self, town, scenario, camera=False, host="127.0.0.1", port=2000,
                  horizon=600, randomize=False, *, camera_rig=SINGLE_CAMERA, depth_supervision=False, camera_every=1,
                  longitudinal_control="legacy", semantic_supervision=False, fixed_forward_gear=False,
-                 friction_force_gain=None):
+                 friction_force_gain=None, electric_conditions=None):
         if scenario not in (*SCENARIOS, "mixed"):
             raise ValueError(f"Unknown scenario {scenario}")
         self.town, self.scenario, self.camera_enabled = town, scenario, camera
@@ -123,6 +124,10 @@ class CarlaEnv(gym.Env):
                                                 or not np.isfinite(friction_force_gain) or friction_force_gain <= 0.):
             raise ValueError("A positive finite friction force gain requires direct pedal control.")
         self.longitudinal_control = longitudinal_control
+        if electric_conditions is not None and (longitudinal_control != "pedals" or friction_force_gain is not None):
+            raise ValueError("Electric dynamics require direct pedals with a single friction model.")
+        self.electric_conditions = electric_conditions
+        self.electric_vehicle = None
         self.friction_force_gain = friction_force_gain
         self.regenerative_decel_mps2 = 0.0
         self.drive_gearing = {"manual_gear_shift": True, "gear": 1} if fixed_forward_gear else {}
@@ -150,6 +155,10 @@ class CarlaEnv(gym.Env):
         if server != "0.9.15" or client != "0.9.15":
             raise RuntimeError(f"Expected CARLA 0.9.15 server and client, got {server} and {client}.")
         self.world = self.client.get_world()
+        self.map = self.world.get_map()
+        if self.map.name.rsplit("/", 1)[-1] != town:
+            self.world = self.client.load_world(town)
+            self.map = self.world.get_map()
         self.original_settings = self.world.get_settings()
         self.original_weather = self.world.get_weather()
         self.actors = []
@@ -160,10 +169,6 @@ class CarlaEnv(gym.Env):
         settings.no_rendering_mode = not camera
         try:
             self.world.apply_settings(settings)
-            self.map = self.world.get_map()
-            if self.map.name.rsplit("/", 1)[-1] != town:
-                self.world = self.client.load_world(town, reset_settings=False)
-                self.map = self.world.get_map()
             if self.semantic_supervision:
                 from avlab.semantic_labels import SemanticLabels
 
@@ -277,6 +282,9 @@ class CarlaEnv(gym.Env):
                 raise RuntimeError(f"No unoccupied 100 m route for {self.current_scenario} in {self.town}.")
             if self.longitudinal_control != "legacy":
                 self.ego_mass = self.ego.get_physics_control().mass
+            self.electric_vehicle = (None if self.electric_conditions is None else
+                                     ElectricVehicle(self.ego_mass, self.electric_conditions))
+            self.last_light_state = None
             self.collisions = deque()
             self._attach(
                 self.world.get_blueprint_library().find("sensor.other.collision"),
@@ -475,6 +483,20 @@ class CarlaEnv(gym.Env):
         return (self.ego.get_wheel_steer_angle(wheels.FL_Wheel)
                 + self.ego.get_wheel_steer_angle(wheels.FR_Wheel)) / 2
 
+    def set_vehicle_indicators(self, signal="off", *, hazard=False):
+        if self.electric_vehicle is None:
+            raise RuntimeError("The electric simulation must be enabled and reset before setting indicators.")
+        self.electric_vehicle.set_indicators(signal, hazard=hazard)
+
+    def _electric_lights(self, actuation):
+        lights = carla.VehicleLightState
+        state = ((int(lights.LeftBlinker) if actuation.left_light else 0)
+                 | (int(lights.RightBlinker) if actuation.right_light else 0)
+                 | (int(lights.Brake) if actuation.brake_light else 0))
+        if state != self.last_light_state:
+            self.ego.set_light_state(lights(state))
+            self.last_light_state = state
+
     def step(self, action):
         action = np.asarray(action)
         if action.shape != self.action_space.shape:
@@ -492,8 +514,19 @@ class CarlaEnv(gym.Env):
                                           regenerative=self.longitudinal_control == "one-pedal")
         regen = pedals.regenerative_decel_mps2 if forward_speed != 0 else 0.0
         native_brake = pedals.friction_brake
+        native_throttle = pedals.accelerator
+        drive_force = 0.0
         friction_decel = 0.0
-        if self.friction_force_gain is not None:
+        electric = self.electric_vehicle
+        if electric is not None:
+            actuation = electric.step(pedals, forward_speed, DT)
+            regen = actuation.regenerative_decel_mps2
+            friction_decel = actuation.friction_decel_mps2
+            drive_force = actuation.drive_force_n
+            native_throttle = 0.0
+            native_brake = pedals.friction_brake * electric.brake_efficiency if abs(forward_speed) < .10 else 0.0
+            self._electric_lights(actuation)
+        elif self.friction_force_gain is not None:
             # Limit the combined requested force to removing the current longitudinal momentum in one tick.
             # The vehicle still receives the native tire, suspension, and collision dynamics.
             remaining = max(0., abs(forward_speed) / DT - regen)
@@ -501,15 +534,14 @@ class CarlaEnv(gym.Env):
             native_brake = 0.0
         self.ego.apply_control(carla.VehicleControl(
             steer=steer,
-            throttle=pedals.accelerator, brake=native_brake, hand_brake=pedals.hand_brake,
+            throttle=native_throttle, brake=native_brake, hand_brake=pedals.hand_brake,
             **self.drive_gearing,
         ))
         total_decel = regen + friction_decel
-        if total_decel > 0:
+        if total_decel > 0 or drive_force > 0:
             forward = self.state["forward"]
-            braking_force = -self.ego_mass * total_decel * float(np.sign(forward_speed))
-            self.ego.add_force(carla.Vector3D(forward.x * braking_force, forward.y * braking_force,
-                                             forward.z * braking_force))
+            force = drive_force - self.ego_mass * total_decel * float(np.sign(forward_speed))
+            self.ego.add_force(carla.Vector3D(forward.x * force, forward.y * force, forward.z * force))
         self._move_hazard()
         frame = self._tick_world()
         self.regenerative_decel_mps2 = regen
@@ -552,4 +584,13 @@ class CarlaEnv(gym.Env):
         }
         if self.friction_force_gain is not None:
             info["actuation"]["friction_force_decel_mps2"] = friction_decel
+        if electric is not None:
+            info["actuation"]["friction_force_decel_mps2"] = friction_decel
+            info["electric_vehicle"] = electric.telemetry() | {
+                "speed_mps": state["speed"], "steering_angle_deg": self.front_wheel_angle_deg(),
+                "accelerator": pedals.accelerator, "friction_brake": pedals.friction_brake,
+                "regenerative_decel_mps2": regen, "friction_decel_mps2": friction_decel,
+                "brake_light": actuation.brake_light, "left_light": actuation.left_light,
+                "right_light": actuation.right_light,
+            }
         return obs, float(reward), terminated, truncated, info
